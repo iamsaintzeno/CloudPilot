@@ -1,0 +1,15 @@
+﻿name: cloudpilot-demo
+
+services:
+  demo-dependency:
+    build: ./demo/dependency
+    ports:
+      - "127.0.0.1:8002:8002"
+
+  demo-api:
+    build: ./demo/api
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      DEPENDENCY_URL: "http://demo-dependency:8002/health"
+    restart: "no"
