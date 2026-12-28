@@ -1,7 +1,9 @@
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import backend.db as db
 import backend.monitor as monitor
 from backend.schemas import Probe
 
@@ -19,6 +21,18 @@ def probe_result(service_id, observed_at="2026-12-28T00:00:00Z"):
         "healthy": True,
         "error_kind": None,
     }
+
+
+def http_response(status_code):
+    return SimpleNamespace(status_code=status_code)
+
+
+def assert_demo_api_incident_count(db_path, expected):
+    with sqlite3.connect(db_path) as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM incidents WHERE service_id = ?", ("demo-api",)
+        ).fetchone()[0]
+    assert count == expected
 
 
 def test_probe_successful_slow_response_is_healthy(monkeypatch):
@@ -198,6 +212,84 @@ def test_check_and_record_survives_database_write_failure(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Database write failed for demo-dependency." in output
     assert "private detail" not in output
+
+
+def test_check_and_record_healthy_baseline_persists_status_without_incident(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "monitor.db"
+    db.init_db(db_path)
+    get = Mock(side_effect=[http_response(200), http_response(200)])
+    monkeypatch.setattr(monitor.CLIENT, "get", get)
+
+    monitor.check_and_record(str(db_path))
+
+    status = db.get_latest_service_status(db_path, "demo-api")
+    assert status is not None
+    assert status.healthy is True
+    assert status.consecutive_failures == 0
+    assert_demo_api_incident_count(db_path, 0)
+    assert [call.args[0] for call in get.call_args_list] == [
+        monitor.SERVICE_URLS["demo-dependency"],
+        monitor.SERVICE_URLS["demo-api"],
+    ]
+
+
+def test_check_and_record_failure_threshold_continued_failure_and_healthy_reset(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "monitor.db"
+    db.init_db(db_path)
+    # Each cycle probes demo-dependency first, followed by demo-api.
+    responses = [http_response(503), http_response(503)] * 5
+    responses.extend([http_response(200), http_response(200)])
+    get = Mock(side_effect=responses)
+    monkeypatch.setattr(monitor.CLIENT, "get", get)
+
+    for expected_streak in (1, 2, 3):
+        monitor.check_and_record(str(db_path))
+        status = db.get_latest_service_status(db_path, "demo-api")
+        assert status is not None
+        assert status.healthy is False
+        assert status.consecutive_failures == expected_streak
+
+    with sqlite3.connect(db_path) as connection:
+        incidents = connection.execute(
+            "SELECT service_id, state FROM incidents WHERE service_id = ?",
+            ("demo-api",),
+        ).fetchall()
+    assert incidents == [("demo-api", "detected")]
+    assert_demo_api_incident_count(db_path, 1)
+
+    for expected_streak in (4, 5):
+        monitor.check_and_record(str(db_path))
+        status = db.get_latest_service_status(db_path, "demo-api")
+        assert status is not None
+        assert status.healthy is False
+        assert status.consecutive_failures == expected_streak
+        assert_demo_api_incident_count(db_path, 1)
+
+    monitor.check_and_record(str(db_path))
+    status = db.get_latest_service_status(db_path, "demo-api")
+    assert status is not None
+    assert status.healthy is True
+    assert status.consecutive_failures == 0
+    with sqlite3.connect(db_path) as connection:
+        incidents = connection.execute(
+            "SELECT service_id, state FROM incidents WHERE service_id = ?",
+            ("demo-api",),
+        ).fetchall()
+    assert incidents == [("demo-api", "detected")]
+    assert_demo_api_incident_count(db_path, 1)
+
+    assert [call.args[0] for call in get.call_args_list] == [
+        url
+        for _ in range(6)
+        for url in (
+            monitor.SERVICE_URLS["demo-dependency"],
+            monitor.SERVICE_URLS["demo-api"],
+        )
+    ]
 
 
 def test_main_initializes_once_and_ctrl_c_stops_after_one_cycle(monkeypatch, capsys):
