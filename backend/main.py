@@ -1,32 +1,98 @@
 """CloudPilot's local control API."""
 
+import asyncio
+import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from . import db
 from .config import load_settings
-from .schemas import HealthResponse, Incident, IncidentList, IncidentReport, ServiceList
+from .diagnosis import diagnose as diagnose_stub
+from .diagnosis import fallback_diagnosis, validate_diagnosis
+from .schemas import (
+    Diagnosis,
+    EvidenceItem,
+    HealthResponse,
+    Incident,
+    IncidentList,
+    IncidentReport,
+    InvestigateRequest,
+    ServiceList,
+)
+
+
+_FRONTEND_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")
+_INVESTIGATION_TIMEOUT_SECONDS = 45
+_LOGGER = logging.getLogger(__name__)
+
+DiagnosisFunction = Callable[[Sequence[EvidenceItem]], Awaitable[Diagnosis]]
+
+
+async def _diagnosis_unavailable(evidence: Sequence[EvidenceItem]) -> Diagnosis:
+    return fallback_diagnosis("No diagnosis adapter is available. Review the collected evidence.")
+
+
+async def _diagnose_with_stub(evidence: Sequence[EvidenceItem]) -> Diagnosis:
+    return diagnose_stub(evidence)
+
+
+def get_diagnosis_function(request: Request) -> DiagnosisFunction:
+    if request.app.state.diag_provider == "stub":
+        return _diagnose_with_stub
+    return _diagnosis_unavailable
+
+
+async def _run_investigation(
+    path: Path, incident: Incident, diagnose: DiagnosisFunction
+) -> None:
+    try:
+        evidence = tuple(item.model_copy(deep=True) for item in incident.evidence)
+        result = await asyncio.wait_for(diagnose(evidence), timeout=_INVESTIGATION_TIMEOUT_SECONDS)
+        diagnosis = validate_diagnosis(
+            result.model_dump_json(exclude={"source"}), incident.evidence, source=result.source
+        )
+    except Exception:
+        diagnosis = fallback_diagnosis("Investigation could not complete. Review the collected evidence.")
+
+    try:
+        await run_in_threadpool(db.finish_investigation, path, incident.id, diagnosis)
+    except sqlite3.Error:
+        # The claim is durable and startup reconciliation can move it to review.
+        _LOGGER.error("Could not persist the investigation outcome")
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    path = load_settings().db_path
+    settings = load_settings()
+    path = settings.db_path
     db.init_db(path)
     db.resolve_interrupted_jobs(path, job="investigation")
     application.state.db_path = path
-    yield
+    application.state.diag_provider = settings.diag_provider
+    application.state.investigation_lock = asyncio.Lock()
+    application.state.investigation_task = None
+    try:
+        yield
+    finally:
+        task = application.state.investigation_task
+        if task is not None:
+            await task
 
 
 app = FastAPI(title="CloudPilot", version="1", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
-    allow_methods=["GET"],
+    allow_origins=_FRONTEND_ORIGINS,
+    allow_methods=["GET", "POST"],
 )
 router = APIRouter(prefix="/api/v1", responses={503: {"description": "Database unavailable"}})
 
@@ -65,6 +131,68 @@ def incident_report(id: str, request: Request) -> IncidentReport:
     if report is None:
         raise HTTPException(status_code=404, detail="Incident not found")
     return report
+
+
+async def _validate_investigation_request(request: Request) -> None:
+    origins = request.headers.getlist("origin")
+    allowed_origins = set(_FRONTEND_ORIGINS)
+    if request.url.hostname in {"127.0.0.1", "localhost", "::1"}:
+        allowed_origins.add(str(request.base_url).rstrip("/"))
+    if (origins and (len(origins) != 1 or origins[0] not in allowed_origins)) or (
+        not origins and request.headers.get("sec-fetch-site") == "cross-site"
+    ):
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(status_code=422, detail="Expected Content-Type application/json")
+    try:
+        InvestigateRequest.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Expected an empty JSON object") from None
+
+
+@router.post(
+    "/incidents/{id}/investigate",
+    status_code=202,
+    responses={
+        403: {"description": "Origin not allowed"},
+        404: {"description": "Incident not found"},
+        409: {"description": "Incident is not in the detected state"},
+        422: {"description": "Expected an empty JSON object"},
+        503: {"description": "Investigation worker or database unavailable"},
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": InvestigateRequest.model_json_schema()}},
+        },
+    },
+)
+async def investigate(
+    id: str,
+    request: Request,
+    diagnose: Annotated[DiagnosisFunction, Depends(get_diagnosis_function)],
+) -> Incident:
+    await _validate_investigation_request(request)
+    state = request.app.state
+    async with state.investigation_lock:
+        task = state.investigation_task
+        busy = task is not None and not task.done()
+        if not busy:
+            claimed = await run_in_threadpool(db.claim_investigation, state.db_path, id)
+            if claimed is not None:
+                state.investigation_task = asyncio.create_task(
+                    _run_investigation(state.db_path, claimed, diagnose)
+                )
+                return claimed
+
+        saved = await run_in_threadpool(db.get_incident, state.db_path, id)
+        if saved is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        if busy and saved.state == "detected":
+            raise HTTPException(status_code=503, detail="Investigation worker busy")
+        raise HTTPException(status_code=409, detail="Incident is not in the detected state")
 
 
 app.include_router(router)

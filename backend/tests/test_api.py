@@ -1,13 +1,19 @@
+import asyncio
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from threading import Barrier, Event
+from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import db
-from backend.main import app
-from backend.schemas import Probe
+from backend import main
+from backend.main import app, get_diagnosis_function
+from backend.schemas import Diagnosis, EvidenceItem, Probe
 
 
 NOW = datetime(2026, 12, 28, 9, tzinfo=timezone.utc)
@@ -27,18 +33,19 @@ def client(db_path):
         yield test_client
 
 
-def detect_incident(path):
+def detect_incident(path, service_id="demo-api", *, evidence=()):
     for seconds in (-4, -2, 0):
         incident = db.record_probe(
             path,
             Probe(
-                service_id="demo-api",
+                service_id=service_id,
                 observed_at=NOW + timedelta(seconds=seconds),
                 status_code=None,
                 latency_ms=None,
                 healthy=False,
                 error_kind="connection_error",
             ),
+            evidence=evidence,
         )
     assert incident is not None
     return incident
@@ -156,7 +163,7 @@ def test_browser_reads_allow_exact_frontend_origins(client, origin):
         "/api/v1/services", headers={"Origin": origin, "Access-Control-Request-Method": "GET"}
     )
     assert preflight.status_code == 200
-    assert preflight.headers["access-control-allow-methods"] == "GET"
+    assert preflight.headers["access-control-allow-methods"] == "GET, POST"
 
 
 @pytest.mark.parametrize(
@@ -173,14 +180,19 @@ def test_other_origins_receive_no_cors_permission(client, origin):
     assert "access-control-allow-origin" not in preflight.headers
 
 
-def test_mutation_routes_are_absent(client):
+def test_only_investigation_mutation_is_exposed(client):
     paths = client.get("/openapi.json").json()["paths"]
     assert set(paths) == {
         "/health", "/api/v1/services", "/api/v1/incidents",
         "/api/v1/incidents/{id}", "/api/v1/incidents/{id}/report",
+        "/api/v1/incidents/{id}/investigate",
     }
+    operation = paths.pop("/api/v1/incidents/{id}/investigate")["post"]
+    assert operation["requestBody"]["required"] is True
+    assert operation["requestBody"]["content"]["application/json"]["schema"]["additionalProperties"] is False
+    assert set(operation["responses"]) == {"202", "403", "404", "409", "422", "503"}
     assert all(set(methods) == {"get"} for methods in paths.values())
-    for operation in ("investigate", "approve", "reject"):
+    for operation in ("approve", "reject"):
         assert client.post(f"/api/v1/incidents/some-id/{operation}", json={}).status_code == 404
 
 
@@ -192,5 +204,256 @@ def test_startup_resolves_an_abandoned_investigation(db_path):
         response = client.get(f"/api/v1/incidents/{incident.id}/report")
         assert response.status_code == 200
         report = response.json()
+        assert report["incident"]["state"] == "needs_review"
+        assert report["audit"][-1]["event_type"] == "investigation_interrupted"
+
+
+@pytest.fixture
+def inject_diagnosis(monkeypatch):
+    def inject(function):
+        monkeypatch.setitem(app.dependency_overrides, get_diagnosis_function, lambda: function)
+    return inject
+
+
+def wait_for_report(client, incident_id, *, state="needs_review"):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        response = client.get(f"/api/v1/incidents/{incident_id}/report")
+        assert response.status_code == 200
+        report = response.json()
+        if report["incident"]["state"] == state:
+            return report
+        sleep(0.01)
+    pytest.fail(f"Incident did not reach {state}")
+
+
+def test_injected_diagnosis_completes_once_and_survives_api_restart(db_path, inject_diagnosis):
+    calls = []
+
+    async def diagnose(evidence):
+        calls.append(tuple(item.id for item in evidence))
+        return Diagnosis(
+            suspected_cause="Fixture fault",
+            evidence_ids=[evidence[0].id],
+            certainty="supported",
+            recommended_action="none",
+            source="stub",
+            summary="Test fixture diagnosis",
+        )
+
+    inject_diagnosis(diagnose)
+    with TestClient(app) as client:
+        incident = detect_incident(db_path)
+        path = f"/api/v1/incidents/{incident.id}/investigate"
+        response = client.post(path, json={}, headers={"Origin": "http://127.0.0.1:5173"})
+        assert response.status_code == 202
+        assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
+        saved = response.json()
+        assert (saved["state"], saved["diagnosis"], saved["proposal"]) == ("investigating", None, None)
+        expected_evidence = incident.model_dump(mode="json")["evidence"]
+        assert saved["evidence"] == expected_evidence
+        report = wait_for_report(client, incident.id)
+        assert client.post(path, json={}).status_code == 409
+        assert report["incident"]["diagnosis"]["source"] == "stub"
+        assert report["incident"]["evidence"] == expected_evidence
+        assert report["incident"]["proposal"] is None
+        assert [event["event_type"] for event in report["audit"]] == [
+            "detected", "investigating", "needs_review",
+        ]
+
+    with TestClient(app) as client:
+        assert client.get(f"/api/v1/incidents/{incident.id}/report").json() == report
+    assert calls == [(incident.evidence[0].id,)]
+
+
+def test_concurrent_investigations_have_one_claim_and_bounded_capacity(client, db_path, inject_diagnosis):
+    first = detect_incident(db_path)
+    second = detect_incident(db_path, "demo-dependency")
+    start = Barrier(4)
+    release = Event()
+    calls = []
+
+    async def diagnose(evidence):
+        calls.append(evidence[0].id)
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return Diagnosis(
+            suspected_cause="Unknown", evidence_ids=[], certainty="unknown",
+            recommended_action="none", source="stub", summary="Test fixture abstention",
+        )
+
+    inject_diagnosis(diagnose)
+    path = f"/api/v1/incidents/{first.id}/investigate"
+
+    def attempt(_):
+        start.wait(timeout=5)
+        return client.post(path, json={}).status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            statuses = list(executor.map(attempt, range(4)))
+        assert sorted(statuses) == [202, 409, 409, 409]
+        assert client.get(f"/api/v1/incidents/{first.id}").json()["state"] == "investigating"
+        assert client.post("/api/v1/incidents/missing/investigate", json={}).status_code == 404
+        second_path = f"/api/v1/incidents/{second.id}/investigate"
+        response = client.post(second_path, json={})
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Investigation worker busy"}
+        assert db.get_incident(db_path, second.id).state == "detected"
+    finally:
+        release.set()
+    wait_for_report(client, first.id)
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        response = client.post(second_path, json={})
+        if response.status_code != 503:
+            break
+        sleep(0.01)
+    assert response.status_code == 202
+    wait_for_report(client, second.id)
+    assert calls == [first.evidence[0].id, second.evidence[0].id]
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "status"),
+    [
+        ({"Origin": "http://localhost:5174", "Content-Type": "application/json"}, "{", 403),
+        ({"Origin": "null", "Content-Type": "application/json"}, "{}", 403),
+        ({"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"}, "{}", 403),
+        ({"Content-Type": "text/plain"}, "{}", 422),
+        ({}, "{}", 422),
+        ({"Content-Type": "application/json"}, '{"private-input":"private-value"}', 422),
+        ({"Content-Type": "application/json"}, "{", 422),
+        ({"Content-Type": "application/json"}, "", 422),
+        ({"Content-Type": "application/json"}, "null", 422),
+        ({"Content-Type": "application/json"}, "[]", 422),
+    ],
+)
+def test_invalid_investigation_requests_do_not_claim(client, db_path, headers, body, status):
+    incident = detect_incident(db_path)
+    response = client.post(f"/api/v1/incidents/{incident.id}/investigate", headers=headers, content=body)
+    assert response.status_code == status
+    assert isinstance(response.json()["detail"], str)
+    assert "private" not in response.text
+    assert db.get_incident(db_path, incident.id).state == "detected"
+
+
+def test_investigation_cors_preflight_and_loopback_same_origin(db_path):
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        incident = detect_incident(db_path)
+        path = f"/api/v1/incidents/{incident.id}/investigate"
+        for origin, status in (("http://localhost:5173", 200), ("http://localhost:5174", 400)):
+            response = client.options(path, headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type",
+            })
+            assert response.status_code == status
+            if status == 200:
+                assert response.headers["access-control-allow-origin"] == origin
+        response = client.post(path, headers={
+            "Origin": "http://127.0.0.1:8000", "Content-Type": "application/json; charset=utf-8",
+        }, content="{}")
+        assert response.status_code == 202
+        report = wait_for_report(client, incident.id)
+        assert report["incident"]["diagnosis"]["source"] == "stub"
+        assert report["incident"]["diagnosis"]["certainty"] == "unknown"
+
+
+def test_unimplemented_provider_remains_labeled_fallback(db_path, monkeypatch):
+    monkeypatch.setenv("DIAG_PROVIDER", "ollama")
+    with TestClient(app) as client:
+        incident = detect_incident(db_path)
+        assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
+        report = wait_for_report(client, incident.id)
+        diagnosis = report["incident"]["diagnosis"]
+        assert diagnosis["source"] == "fallback"
+        assert diagnosis["certainty"] == "unknown"
+        assert diagnosis["recommended_action"] == "none"
+        assert "No diagnosis adapter" in diagnosis["summary"]
+
+
+def test_stub_recommendation_is_saved_without_creating_proposal(client, db_path):
+    evidence = (
+        EvidenceItem(
+            id=str(uuid4()), kind="probe", service_id="demo-api",
+            observed_at=NOW, message="Connection refused",
+        ),
+        EvidenceItem(
+            id=str(uuid4()), kind="runtime", service_id="demo-api",
+            observed_at=NOW, message="Container exited",
+        ),
+    )
+    incident = detect_incident(db_path, evidence=evidence)
+    assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
+    saved = wait_for_report(client, incident.id)["incident"]
+    assert saved["diagnosis"]["source"] == "stub"
+    assert saved["diagnosis"]["recommended_action"] == "restart_demo_api"
+    assert saved["diagnosis"]["evidence_ids"] == [item.id for item in evidence]
+    assert saved["proposal"] is None
+
+
+@pytest.mark.parametrize("failure", ["exception", "timeout", "unknown_evidence"])
+def test_background_failure_persists_safe_fallback(client, db_path, inject_diagnosis, monkeypatch, failure):
+    cancelled = Event()
+
+    async def diagnose(evidence):
+        if failure == "exception":
+            raise RuntimeError("private provider error")
+        if failure == "timeout":
+            try:
+                await asyncio.sleep(30)
+            finally:
+                cancelled.set()
+        return Diagnosis(
+            suspected_cause="Fabricated source", evidence_ids=["missing"], certainty="supported",
+            recommended_action="restart_demo_api", source="stub", summary="private fabricated details",
+        )
+
+    inject_diagnosis(diagnose)
+    monkeypatch.setattr(main, "_INVESTIGATION_TIMEOUT_SECONDS", 0.05)
+    incident = detect_incident(db_path)
+    assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
+    report = wait_for_report(client, incident.id)
+    saved = report["incident"]
+    assert saved["diagnosis"]["certainty"] == "unknown"
+    assert saved["diagnosis"]["source"] == "fallback"
+    assert saved["diagnosis"]["recommended_action"] == "none"
+    assert saved["diagnosis"]["evidence_ids"] == []
+    assert saved["proposal"] is None
+    assert "private" not in str(report)
+    if failure == "timeout":
+        assert cancelled.is_set()
+
+
+def test_claim_database_error_returns_503(client, db_path, monkeypatch):
+    incident = detect_incident(db_path)
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("private database details")
+
+    monkeypatch.setattr(db, "claim_investigation", unavailable)
+    response = client.post(f"/api/v1/incidents/{incident.id}/investigate", json={})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Database unavailable"}
+    assert db.get_incident(db_path, incident.id).state == "detected"
+
+
+def test_background_write_failure_is_reconciled_at_restart(db_path, monkeypatch):
+    write_attempted = Event()
+
+    def unavailable(*args):
+        write_attempted.set()
+        raise sqlite3.OperationalError("private database details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "finish_investigation", unavailable)
+        with TestClient(app) as client:
+            incident = detect_incident(db_path)
+            assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
+            assert write_attempted.wait(timeout=5)
+            assert db.get_incident(db_path, incident.id).state == "investigating"
+    with TestClient(app) as client:
+        report = client.get(f"/api/v1/incidents/{incident.id}/report").json()
         assert report["incident"]["state"] == "needs_review"
         assert report["audit"][-1]["event_type"] == "investigation_interrupted"
