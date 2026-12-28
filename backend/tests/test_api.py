@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -7,11 +8,13 @@ from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import db
 from backend import main
+from backend.diagnosis import diagnose_with_ollama
 from backend.main import app, get_diagnosis_function
 from backend.schemas import Diagnosis, EvidenceItem, Probe
 
@@ -230,7 +233,8 @@ def wait_for_report(client, incident_id, *, state="needs_review"):
 def test_injected_diagnosis_completes_once_and_survives_api_restart(db_path, inject_diagnosis):
     calls = []
 
-    async def diagnose(evidence):
+    async def diagnose(evidence, service_id):
+        assert service_id == "demo-api"
         calls.append(tuple(item.id for item in evidence))
         return Diagnosis(
             suspected_cause="Fixture fault",
@@ -273,7 +277,7 @@ def test_concurrent_investigations_have_one_claim_and_bounded_capacity(client, d
     release = Event()
     calls = []
 
-    async def diagnose(evidence):
+    async def diagnose(evidence, service_id):
         calls.append(evidence[0].id)
         while not release.is_set():
             await asyncio.sleep(0.01)
@@ -360,17 +364,41 @@ def test_investigation_cors_preflight_and_loopback_same_origin(db_path):
         assert report["incident"]["diagnosis"]["certainty"] == "unknown"
 
 
-def test_unimplemented_provider_remains_labeled_fallback(db_path, monkeypatch):
+def test_configured_ollama_provider_persists_validated_result(db_path, monkeypatch):
     monkeypatch.setenv("DIAG_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:3b")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert payload["model"] == "qwen2.5:3b"
+        data = json.loads(payload["messages"][1]["content"])
+        assert data["service_id"] == "demo-api"
+        result = {
+            "suspected_cause": "Unknown", "evidence_ids": [data["evidence"][0]["id"]],
+            "certainty": "uncertain", "recommended_action": "none",
+            "summary": "A connection failure alone does not establish the cause.",
+        }
+        return httpx.Response(200, json={
+            "done": True, "message": {"role": "assistant", "content": json.dumps(result)},
+        })
+
+    async def mocked_ollama(evidence, service_id, *, settings):
+        return await diagnose_with_ollama(
+            evidence, service_id, settings=settings, transport=httpx.MockTransport(handler),
+        )
+
+    monkeypatch.setattr(main, "diagnose_with_ollama", mocked_ollama)
     with TestClient(app) as client:
         incident = detect_incident(db_path)
         assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
         report = wait_for_report(client, incident.id)
         diagnosis = report["incident"]["diagnosis"]
-        assert diagnosis["source"] == "fallback"
-        assert diagnosis["certainty"] == "unknown"
+        assert diagnosis["source"] == "ollama"
+        assert diagnosis["certainty"] == "uncertain"
         assert diagnosis["recommended_action"] == "none"
-        assert "No diagnosis adapter" in diagnosis["summary"]
+        assert diagnosis["evidence_ids"] == [incident.evidence[0].id]
+        assert report["incident"]["proposal"] is None
 
 
 def test_stub_recommendation_is_saved_without_creating_proposal(client, db_path):
@@ -397,7 +425,7 @@ def test_stub_recommendation_is_saved_without_creating_proposal(client, db_path)
 def test_background_failure_persists_safe_fallback(client, db_path, inject_diagnosis, monkeypatch, failure):
     cancelled = Event()
 
-    async def diagnose(evidence):
+    async def diagnose(evidence, service_id):
         if failure == "exception":
             raise RuntimeError("private provider error")
         if failure == "timeout":

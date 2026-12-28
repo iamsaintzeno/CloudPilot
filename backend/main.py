@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -16,8 +17,9 @@ from pydantic import ValidationError
 
 from . import db
 from .config import load_settings
+from .diagnosis import DIAGNOSIS_TIMEOUT_SECONDS as _INVESTIGATION_TIMEOUT_SECONDS
 from .diagnosis import diagnose as diagnose_stub
-from .diagnosis import fallback_diagnosis, validate_diagnosis
+from .diagnosis import diagnose_with_ollama, fallback_diagnosis, validate_diagnosis
 from .schemas import (
     Diagnosis,
     EvidenceItem,
@@ -26,29 +28,26 @@ from .schemas import (
     IncidentList,
     IncidentReport,
     InvestigateRequest,
+    ServiceId,
     ServiceList,
 )
 
 
 _FRONTEND_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")
-_INVESTIGATION_TIMEOUT_SECONDS = 45
 _LOGGER = logging.getLogger(__name__)
 
-DiagnosisFunction = Callable[[Sequence[EvidenceItem]], Awaitable[Diagnosis]]
+DiagnosisFunction = Callable[[Sequence[EvidenceItem], ServiceId], Awaitable[Diagnosis]]
 
 
-async def _diagnosis_unavailable(evidence: Sequence[EvidenceItem]) -> Diagnosis:
-    return fallback_diagnosis("No diagnosis adapter is available. Review the collected evidence.")
-
-
-async def _diagnose_with_stub(evidence: Sequence[EvidenceItem]) -> Diagnosis:
+async def _diagnose_with_stub(evidence: Sequence[EvidenceItem], service_id: ServiceId) -> Diagnosis:
     return diagnose_stub(evidence)
 
 
 def get_diagnosis_function(request: Request) -> DiagnosisFunction:
-    if request.app.state.diag_provider == "stub":
-        return _diagnose_with_stub
-    return _diagnosis_unavailable
+    settings = request.app.state.settings
+    if settings.diag_provider == "ollama":
+        return partial(diagnose_with_ollama, settings=settings)
+    return _diagnose_with_stub
 
 
 async def _run_investigation(
@@ -56,7 +55,9 @@ async def _run_investigation(
 ) -> None:
     try:
         evidence = tuple(item.model_copy(deep=True) for item in incident.evidence)
-        result = await asyncio.wait_for(diagnose(evidence), timeout=_INVESTIGATION_TIMEOUT_SECONDS)
+        result = await asyncio.wait_for(
+            diagnose(evidence, incident.service_id), timeout=_INVESTIGATION_TIMEOUT_SECONDS
+        )
         diagnosis = validate_diagnosis(
             result.model_dump_json(exclude={"source"}), incident.evidence, source=result.source
         )
@@ -77,7 +78,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     db.init_db(path)
     db.resolve_interrupted_jobs(path, job="investigation")
     application.state.db_path = path
-    application.state.diag_provider = settings.diag_provider
+    application.state.settings = settings
     application.state.investigation_lock = asyncio.Lock()
     application.state.investigation_task = None
     try:
