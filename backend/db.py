@@ -1,0 +1,722 @@
+"""Shared SQLite storage for the control plane and monitor."""
+
+import json
+import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic, sleep
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import TypeAdapter
+
+from .schemas import (
+    AuditEvent,
+    Diagnosis,
+    EvidenceItem,
+    EvidenceSnapshot,
+    Incident,
+    IncidentReport,
+    IncidentState,
+    Probe,
+    Proposal,
+    RuntimeObservation,
+    ServiceStatus,
+    UtcTimestamp,
+    Verification,
+)
+
+
+BUSY_TIMEOUT_SECONDS = 5.0
+_INCIDENT_THRESHOLD = 3
+_EVIDENCE_ADAPTER = TypeAdapter(EvidenceSnapshot)
+_TIMESTAMP_ADAPTER = TypeAdapter(UtcTimestamp)
+
+
+@dataclass(frozen=True)
+class ClaimedAction:
+    id: str
+    incident_id: str
+    type: Literal["restart_demo_api"]
+    target: Literal["demo-api"]
+    approved_at: datetime
+    expires_at: datetime
+    claimed_at: datetime
+
+_SCHEMA = """
+BEGIN IMMEDIATE;
+
+CREATE TABLE IF NOT EXISTS services (
+    id TEXT NOT NULL PRIMARY KEY,
+    observed_at TEXT,
+    status_code INTEGER,
+    latency_ms REAL CHECK (latency_ms >= 0),
+    healthy INTEGER CHECK (healthy IN (0, 1)),
+    error_kind TEXT CHECK (error_kind IN ('timeout', 'connection_error', 'http_error', 'slow')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    last_observed_healthy INTEGER CHECK (last_observed_healthy IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS runtime_observations (
+    service_id TEXT NOT NULL REFERENCES services(id) CHECK (service_id = 'demo-api'),
+    state TEXT NOT NULL CHECK (state IN ('running', 'exited', 'unknown')),
+    observed_at TEXT NOT NULL,
+    logs_json TEXT NOT NULL,
+    PRIMARY KEY (service_id, observed_at)
+);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id TEXT NOT NULL PRIMARY KEY,
+    service_id TEXT NOT NULL REFERENCES services(id),
+    state TEXT NOT NULL CHECK (
+        state IN (
+            'detected', 'investigating', 'awaiting_approval', 'needs_review',
+            'approved', 'recovering', 'verifying', 'recovered', 'failed'
+        )
+    ),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    diagnosis_json TEXT,
+    proposal_json TEXT,
+    verification_json TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_incident_per_service
+    ON incidents(service_id)
+    WHERE state IN (
+        'detected', 'investigating', 'awaiting_approval', 'approved', 'recovering', 'verifying'
+    );
+
+CREATE TABLE IF NOT EXISTS actions (
+    id TEXT NOT NULL PRIMARY KEY,
+    incident_id TEXT NOT NULL UNIQUE REFERENCES incidents(id),
+    type TEXT NOT NULL CHECK (type = 'restart_demo_api'),
+    target TEXT NOT NULL REFERENCES services(id) CHECK (target = 'demo-api'),
+    approved_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    claimed_at TEXT,
+    result_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT NOT NULL PRIMARY KEY,
+    incident_id TEXT NOT NULL REFERENCES incidents(id),
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+
+INSERT INTO services (id) VALUES ('demo-api'), ('demo-dependency')
+ON CONFLICT (id) DO NOTHING;
+
+COMMIT;
+"""
+
+
+def connect(db_path: Path | str) -> sqlite3.Connection:
+    """Open a connection owned by the calling thread, with foreign keys and a busy timeout."""
+    connection = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SECONDS)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def init_db(db_path: Path | str) -> None:
+    """Enable WAL and atomically initialize the shared database without resetting its data."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(path)) as connection:
+        _enable_wal(connection)
+        connection.executescript(_SCHEMA)
+
+
+def _enable_wal(connection: sqlite3.Connection) -> None:
+    # Concurrent first-time WAL switches can return SQLITE_BUSY without waiting.
+    deadline = monotonic() + BUSY_TIMEOUT_SECONDS
+    while True:
+        try:
+            mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            remaining = deadline - monotonic()
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or remaining <= 0:
+                raise
+            sleep(min(0.05, remaining))
+        else:
+            if mode != "wal":
+                raise sqlite3.OperationalError("Could not enable WAL for the CloudPilot database")
+            return
+
+
+def get_latest_service_status(db_path: Path | str, service_id: str) -> ServiceStatus | None:
+    """Return the most recent persisted probe, or a pre-probe status for a seeded service."""
+    with closing(connect(db_path)) as connection:
+        row = connection.execute(
+            """
+            SELECT id, healthy, status_code, latency_ms, observed_at, error_kind, consecutive_failures
+            FROM services WHERE id = ?
+            """,
+            (service_id,),
+        ).fetchone()
+    return _service_status_from_row(row) if row is not None else None
+
+
+def list_service_statuses(db_path: Path | str) -> list[ServiceStatus]:
+    with closing(connect(db_path)) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, healthy, status_code, latency_ms, observed_at, error_kind, consecutive_failures
+            FROM services ORDER BY id
+            """
+        ).fetchall()
+    return [_service_status_from_row(row) for row in rows]
+
+
+def _service_status_from_row(row: sqlite3.Row) -> ServiceStatus:
+    fields = dict(row)
+    if fields["healthy"] is not None:
+        fields["healthy"] = bool(fields["healthy"])
+    return ServiceStatus.model_validate(fields)
+
+
+def save_runtime_observation(db_path: Path | str, observation: RuntimeObservation) -> None:
+    """Store an already sanitized observation. Replay of the same timestamp is a no-op."""
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute(
+            """
+            INSERT INTO runtime_observations (service_id, state, observed_at, logs_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (service_id, observed_at) DO NOTHING
+            """,
+            (
+                observation.service_id,
+                observation.state,
+                _storage_timestamp(observation.observed_at),
+                json.dumps(observation.logs, ensure_ascii=False),
+            ),
+        )
+
+
+def get_latest_runtime_observation(
+    db_path: Path | str, service_id: str
+) -> RuntimeObservation | None:
+    """Return the latest recorded runtime observation, regardless of its age."""
+    with closing(connect(db_path)) as connection:
+        row = connection.execute(
+            """
+            SELECT service_id, state, observed_at, logs_json
+            FROM runtime_observations WHERE service_id = ?
+            ORDER BY observed_at DESC LIMIT 1
+            """,
+            (service_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return RuntimeObservation(
+        service_id=row["service_id"],
+        state=row["state"],
+        observed_at=row["observed_at"],
+        logs=json.loads(row["logs_json"]),
+    )
+
+
+def record_probe(
+    db_path: Path | str, probe: Probe, *, evidence: Sequence[EvidenceItem] = ()
+) -> Incident | None:
+    """Persist a new probe and return the incident only if this call opened one."""
+    snapshot = _EVIDENCE_ADAPTER.validate_python(evidence)
+    for item in snapshot:
+        UUID(item.id)
+
+    observed_at = _storage_timestamp(probe.observed_at)
+    failed = not probe.healthy or probe.error_kind == "slow"
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous = connection.execute(
+            "SELECT observed_at, consecutive_failures FROM services WHERE id = ?",
+            (probe.service_id,),
+        ).fetchone()
+        latest = previous["observed_at"]
+        if latest is not None and probe.observed_at <= datetime.fromisoformat(latest):
+            return None
+
+        streak = previous["consecutive_failures"] + 1 if failed else 0
+        connection.execute(
+            """
+            UPDATE services
+            SET observed_at = ?, status_code = ?, latency_ms = ?, healthy = ?, error_kind = ?,
+                consecutive_failures = ?, last_observed_healthy = ?
+            WHERE id = ?
+            """,
+            (
+                observed_at,
+                probe.status_code,
+                probe.latency_ms,
+                probe.healthy,
+                probe.error_kind,
+                streak,
+                not failed,
+                probe.service_id,
+            ),
+        )
+        # The threshold is crossed once per streak, even if the incident becomes terminal.
+        if streak == _INCIDENT_THRESHOLD:
+            return _open_incident(connection, probe, snapshot)
+    return None
+
+
+def _open_incident(
+    connection: sqlite3.Connection, probe: Probe, evidence: list[EvidenceItem]
+) -> Incident | None:
+    if not evidence:
+        result = probe.error_kind or "unhealthy"
+        evidence = [
+            EvidenceItem(
+                id=str(uuid4()),
+                kind="probe",
+                service_id=probe.service_id,
+                message=f"Probe reported {result}",
+                observed_at=probe.observed_at,
+            )
+        ]
+    incident = Incident(
+        id=str(uuid4()),
+        service_id=probe.service_id,
+        state="detected",
+        created_at=probe.observed_at,
+        updated_at=probe.observed_at,
+        evidence=evidence,
+    )
+    observed_at = _storage_timestamp(probe.observed_at)
+    inserted = connection.execute(
+        """
+        INSERT INTO incidents (id, service_id, state, created_at, updated_at, evidence_json)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+        """,
+        (
+            incident.id,
+            incident.service_id,
+            incident.state,
+            observed_at,
+            observed_at,
+            _EVIDENCE_ADAPTER.dump_json(incident.evidence).decode("utf-8"),
+        ),
+    )
+    if inserted.rowcount == 0:
+        return None
+
+    _write_audit(
+        connection,
+        incident.id,
+        "detected",
+        observed_at,
+        "Monitor observed three consecutive failed or slow probes",
+    )
+    return incident
+
+
+def _write_audit(
+    connection: sqlite3.Connection, incident_id: str, event_type: str, at: str, detail: str
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO audit_events (id, incident_id, event_type, occurred_at, detail_json)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (str(uuid4()), incident_id, event_type, at, json.dumps({"message": detail})),
+    )
+
+
+def _storage_timestamp(value: datetime) -> str:
+    """Use fixed-width UTC text so SQLite sorts by observation time."""
+    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _operation_time(now: datetime | None) -> datetime:
+    return datetime.now(timezone.utc) if now is None else _TIMESTAMP_ADAPTER.validate_python(now)
+
+
+@contextmanager
+def _write_transaction(db_path: Path | str) -> Iterator[sqlite3.Connection]:
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        yield connection
+
+
+def _load_incident(connection: sqlite3.Connection, incident_id: str) -> Incident | None:
+    row = connection.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+    return _incident_from_row(row) if row is not None else None
+
+
+def _incident_from_row(row: sqlite3.Row) -> Incident:
+    fields = dict(row)
+    for field in ("evidence", "diagnosis", "proposal", "verification"):
+        value = fields.pop(f"{field}_json")
+        fields[field] = json.loads(value) if value is not None else None
+    return Incident.model_validate(fields)
+
+
+def get_incident(db_path: Path | str, incident_id: str) -> Incident | None:
+    with closing(connect(db_path)) as connection:
+        return _load_incident(connection, incident_id)
+
+
+def list_recent_incidents(db_path: Path | str) -> list[Incident]:
+    """Return the newest 50 incidents by creation time, with ties in insertion order."""
+    with closing(connect(db_path)) as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM incidents
+            ORDER BY replace(replace(created_at, '+00:00', ''), 'Z', '') DESC, rowid DESC
+            LIMIT 50
+            """
+        ).fetchall()
+    return [_incident_from_row(row) for row in rows]
+
+
+def get_incident_report(db_path: Path | str, incident_id: str) -> IncidentReport | None:
+    """Read the incident and its audit trail from the same SQLite snapshot."""
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute("BEGIN")
+        incident = _load_incident(connection, incident_id)
+        if incident is None:
+            return None
+        rows = connection.execute(
+            "SELECT * FROM audit_events WHERE incident_id = ? ORDER BY rowid", (incident_id,)
+        ).fetchall()
+        audit = [
+            AuditEvent(
+                id=row["id"],
+                event_type=row["event_type"],
+                occurred_at=row["occurred_at"],
+                detail=json.loads(row["detail_json"])["message"],
+            )
+            for row in rows
+        ]
+        return IncidentReport(incident=incident, audit=audit)
+
+
+def _change_incident(
+    connection: sqlite3.Connection,
+    incident_id: str,
+    expected: IncidentState,
+    state: IncidentState,
+    at: str,
+    *,
+    detail: str,
+    event_type: str | None = None,
+    diagnosis: Diagnosis | None = None,
+    proposal: Proposal | None = None,
+    verification: Verification | None = None,
+) -> bool:
+    changed = connection.execute(
+        """
+        UPDATE incidents SET state = ?, updated_at = ?,
+            diagnosis_json = COALESCE(?, diagnosis_json),
+            proposal_json = COALESCE(?, proposal_json),
+            verification_json = COALESCE(?, verification_json)
+        WHERE id = ? AND state = ?
+        """,
+        (
+            state,
+            at,
+            diagnosis.model_dump_json() if diagnosis is not None else None,
+            proposal.model_dump_json() if proposal is not None else None,
+            verification.model_dump_json() if verification is not None else None,
+            incident_id,
+            expected,
+        ),
+    )
+    if changed.rowcount != 1:
+        return False
+    _write_audit(connection, incident_id, event_type or state, at, detail)
+    return True
+
+
+def claim_investigation(
+    db_path: Path | str, incident_id: str, *, now: datetime | None = None
+) -> Incident | None:
+    """Claim a detected incident once. A stale or unknown incident returns None."""
+    with _write_transaction(db_path) as connection:
+        if not _change_incident(
+            connection, incident_id, "detected", "investigating",
+            _storage_timestamp(_operation_time(now)), detail="Human requested investigation",
+        ):
+            return None
+        return _load_incident(connection, incident_id)
+
+
+def finish_investigation(
+    db_path: Path | str,
+    incident_id: str,
+    diagnosis: Diagnosis,
+    *,
+    proposal: Proposal | None = None,
+    now: datetime | None = None,
+) -> Incident | None:
+    """Store a prepared diagnosis and optional policy-approved proposal."""
+    with _write_transaction(db_path) as connection:
+        at = _operation_time(now)
+        row = connection.execute(
+            """
+            SELECT incidents.service_id, services.last_observed_healthy
+            FROM incidents JOIN services ON services.id = incidents.service_id
+            WHERE incidents.id = ? AND incidents.state = 'investigating'
+            """,
+            (incident_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["last_observed_healthy"]:
+            proposal = None
+            detail = "Service returned to health without a CloudPilot action"
+        elif proposal is None:
+            detail = "Investigation completed without a recovery proposal"
+        elif (
+            proposal.target != row["service_id"]
+            or proposal.expires_at <= at
+            or diagnosis.certainty != "supported"
+            or diagnosis.recommended_action != proposal.action
+        ):
+            return None
+        else:
+            detail = "Investigation completed with a recovery proposal"
+        state = "awaiting_approval" if proposal is not None else "needs_review"
+        if not _change_incident(
+            connection, incident_id, "investigating", state, _storage_timestamp(at),
+            detail=detail, diagnosis=diagnosis, proposal=proposal,
+        ):
+            return None
+        return _load_incident(connection, incident_id)
+
+
+def _pending_proposal(
+    connection: sqlite3.Connection, incident_id: str, proposal_id: str
+) -> Proposal | None:
+    row = connection.execute(
+        "SELECT proposal_json FROM incidents WHERE id = ? AND state = 'awaiting_approval'",
+        (incident_id,),
+    ).fetchone()
+    if row is None or row["proposal_json"] is None:
+        return None
+    proposal = Proposal.model_validate_json(row["proposal_json"])
+    return proposal if proposal.id == proposal_id else None
+
+
+def approve_action(
+    db_path: Path | str, incident_id: str, proposal_id: str, *, now: datetime | None = None
+) -> Incident | None:
+    """Persist human approval and enqueue its saved proposal in the same transaction.
+
+    The caller is responsible for the policy check of current evidence.
+    """
+    with _write_transaction(db_path) as connection:
+        at = _operation_time(now)
+        proposal = _pending_proposal(connection, incident_id, proposal_id)
+        if proposal is None or proposal.expires_at <= at:
+            return None
+        timestamp = _storage_timestamp(at)
+        if not _change_incident(
+            connection, incident_id, "awaiting_approval", "approved", timestamp,
+            detail="Human approval received",
+        ):
+            return None
+        connection.execute(
+            """
+            INSERT INTO actions (id, incident_id, type, target, approved_at, expires_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'approved')
+            """,
+            (
+                proposal.id, incident_id, proposal.action, proposal.target,
+                timestamp, _storage_timestamp(proposal.expires_at),
+            ),
+        )
+        return _load_incident(connection, incident_id)
+
+
+def dismiss_proposal(
+    db_path: Path | str,
+    incident_id: str,
+    proposal_id: str,
+    *,
+    reason: Literal["rejected", "expired"],
+    now: datetime | None = None,
+) -> Incident | None:
+    """Move a pending proposal to review on explicit rejection or expiry."""
+    details = {"rejected": "Human rejected the proposal", "expired": "Recovery proposal expired"}
+    if reason not in details:
+        raise ValueError("Proposal dismissal reason must be rejected or expired")
+    with _write_transaction(db_path) as connection:
+        at = _operation_time(now)
+        proposal = _pending_proposal(connection, incident_id, proposal_id)
+        if proposal is None or (proposal.expires_at <= at) != (reason == "expired"):
+            return None
+        if not _change_incident(
+            connection, incident_id, "awaiting_approval", "needs_review", _storage_timestamp(at),
+            detail=details[reason], event_type=reason,
+        ):
+            return None
+        return _load_incident(connection, incident_id)
+
+
+def claim_recovery_action(
+    db_path: Path | str, *, now: datetime | None = None
+) -> ClaimedAction | None:
+    """Claim one approved, unexpired action and mark its incident recovering."""
+    with _write_transaction(db_path) as connection:
+        at = _operation_time(now)
+        rows = connection.execute(
+            """
+            SELECT actions.* FROM actions JOIN incidents ON incidents.id = actions.incident_id
+            WHERE actions.status = 'approved' AND actions.claimed_at IS NULL
+                AND incidents.state = 'approved' AND incidents.service_id = actions.target
+            ORDER BY actions.approved_at, actions.id
+            """
+        )
+        for action in rows:
+            expires_at = datetime.fromisoformat(action["expires_at"])
+            if expires_at <= at:
+                continue
+            timestamp = _storage_timestamp(at)
+            changed = connection.execute(
+                """
+                UPDATE actions SET status = 'claimed', claimed_at = ?
+                WHERE id = ? AND status = 'approved' AND claimed_at IS NULL
+                """,
+                (timestamp, action["id"]),
+            )
+            if changed.rowcount != 1:
+                continue
+            if not _change_incident(
+                connection, action["incident_id"], "approved", "recovering", timestamp,
+                detail="Private worker claimed the approved action",
+            ):
+                raise sqlite3.IntegrityError("Claimed action has no matching approved incident")
+            return ClaimedAction(
+                id=action["id"],
+                incident_id=action["incident_id"],
+                type=action["type"],
+                target=action["target"],
+                approved_at=datetime.fromisoformat(action["approved_at"]),
+                expires_at=expires_at,
+                claimed_at=at,
+            )
+    return None
+
+
+def _claimed_incident_id(connection: sqlite3.Connection, action_id: str) -> str | None:
+    row = connection.execute(
+        "SELECT incident_id FROM actions WHERE id = ? AND status = 'claimed' AND claimed_at IS NOT NULL",
+        (action_id,),
+    ).fetchone()
+    return row["incident_id"] if row is not None else None
+
+
+def mark_recovery_verifying(
+    db_path: Path | str, action_id: str, *, now: datetime | None = None
+) -> Incident | None:
+    with _write_transaction(db_path) as connection:
+        incident_id = _claimed_incident_id(connection, action_id)
+        if incident_id is None or not _change_incident(
+            connection, incident_id, "recovering", "verifying",
+            _storage_timestamp(_operation_time(now)), detail="Recovery reported ready for verification",
+        ):
+            return None
+        return _load_incident(connection, incident_id)
+
+
+def finish_recovery(
+    db_path: Path | str,
+    action_id: str,
+    *,
+    verification: Verification | None = None,
+    now: datetime | None = None,
+) -> Incident | None:
+    """Record execution failure or the outcome of verification for a claimed action."""
+    if verification is None:
+        expected, state = "recovering", "failed"
+        detail = "Recovery execution failed before verification"
+    elif verification.healthy:
+        if verification.checks < 3:
+            return None
+        expected, state = "verifying", "recovered"
+        detail = "Recovery verified by healthy probes"
+    else:
+        expected, state = "verifying", "failed"
+        detail = "Recovery did not pass health verification"
+    with _write_transaction(db_path) as connection:
+        incident_id = _claimed_incident_id(connection, action_id)
+        if incident_id is None or not _change_incident(
+            connection, incident_id, expected, state, _storage_timestamp(_operation_time(now)),
+            detail=detail, verification=verification,
+        ):
+            return None
+        _finish_action(connection, action_id, state, detail)
+        return _load_incident(connection, incident_id)
+
+
+def _finish_action(
+    connection: sqlite3.Connection,
+    action_id: str,
+    state: Literal["recovered", "failed"],
+    detail: str,
+) -> None:
+    changed = connection.execute(
+        """
+        UPDATE actions SET status = ?, result_json = ?
+        WHERE id = ? AND status = 'claimed' AND claimed_at IS NOT NULL
+        """,
+        (
+            "succeeded" if state == "recovered" else "failed",
+            json.dumps({"outcome": state, "message": detail}),
+            action_id,
+        ),
+    )
+    if changed.rowcount != 1:
+        raise sqlite3.IntegrityError("Recovery outcome has no matching claimed action")
+
+
+def resolve_interrupted_jobs(
+    db_path: Path | str, *, job: Literal["investigation", "recovery"], now: datetime | None = None
+) -> int:
+    """Resolve one owner's abandoned jobs at startup, after its previous instance has stopped."""
+    if job == "investigation":
+        in_flight, state = ("investigating",), "needs_review"
+        detail = "Investigation interrupted by process restart"
+    elif job == "recovery":
+        in_flight, state = ("recovering", "verifying"), "failed"
+        detail = "Recovery interrupted by process restart. Manual review required"
+    else:
+        raise ValueError("Job must be investigation or recovery")
+    count = 0
+    with _write_transaction(db_path) as connection:
+        at = _storage_timestamp(_operation_time(now))
+        placeholders = ", ".join("?" for _ in in_flight)
+        rows = connection.execute(
+            f"""
+            SELECT incidents.id, incidents.state, actions.id AS action_id
+            FROM incidents LEFT JOIN actions ON actions.incident_id = incidents.id
+                AND actions.status = 'claimed' AND actions.claimed_at IS NOT NULL
+            WHERE incidents.state IN ({placeholders})
+            """,
+            in_flight,
+        ).fetchall()
+        for row in rows:
+            if not _change_incident(
+                connection, row["id"], row["state"], state, at,
+                detail=detail, event_type=f"{job}_interrupted",
+            ):
+                continue
+            if job == "recovery" and row["action_id"] is not None:
+                _finish_action(connection, row["action_id"], "failed", detail)
+            count += 1
+    return count
