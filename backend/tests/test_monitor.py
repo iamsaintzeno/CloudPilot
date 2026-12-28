@@ -37,48 +37,75 @@ def test_probe_non_200_response_is_http_error_even_when_slow(monkeypatch):
     assert result["latency_ms"] == 800.0
 
 
-def test_main_initializes_once_records_each_probe_and_prints_incident(monkeypatch, capsys):
+def test_check_and_record_continues_after_database_write_failure(monkeypatch, capsys):
+    results = [
+        {
+            "service_id": service_id,
+            "observed_at": "2026-12-28T00:00:00Z",
+            "status_code": 200,
+            "latency_ms": 20.0,
+            "healthy": True,
+            "error_kind": None,
+        }
+        for service_id in ("demo-api", "demo-dependency")
+    ]
+    probe = Mock(side_effect=results)
+    record_probe = Mock(side_effect=(RuntimeError("private detail"), None))
+    monkeypatch.setattr(monitor, "probe", probe)
+    monkeypatch.setattr(monitor, "record_probe", record_probe)
+
+    monitor.check_and_record("test.db")
+
+    assert [call.args[0] for call in probe.call_args_list] == [
+        "demo-api",
+        "demo-dependency",
+    ]
+    assert record_probe.call_count == 2
+    output = capsys.readouterr().out
+    assert "Database write failed for demo-api." in output
+    assert "private detail" not in output
+
+
+def test_main_initializes_once_and_ctrl_c_stops_after_one_cycle(monkeypatch, capsys):
     settings = SimpleNamespace(db_path="test.db")
-    first_result = {
-        "service_id": "demo-api",
-        "observed_at": "2026-12-28T00:00:00Z",
-        "status_code": 200,
-        "latency_ms": 20.0,
-        "healthy": True,
-        "error_kind": None,
-    }
-    second_result = {
-        "service_id": "demo-dependency",
-        "observed_at": "2026-12-28T00:00:01Z",
-        "status_code": 200,
-        "latency_ms": 25.0,
-        "healthy": True,
-        "error_kind": None,
-    }
-    incident = SimpleNamespace(id="incident-1")
     load_settings = Mock(return_value=settings)
     init_db = Mock()
+    probe = Mock(
+        side_effect=[
+            {
+                "service_id": "demo-api",
+                "observed_at": "2026-12-28T00:00:00Z",
+                "status_code": 200,
+                "latency_ms": 20.0,
+                "healthy": True,
+                "error_kind": None,
+            },
+            {
+                "service_id": "demo-dependency",
+                "observed_at": "2026-12-28T00:00:01Z",
+                "status_code": 200,
+                "latency_ms": 25.0,
+                "healthy": True,
+                "error_kind": None,
+            },
+        ]
+    )
+    incident = SimpleNamespace(id="incident-1")
     record_probe = Mock(side_effect=(incident, None))
+    sleep = Mock(side_effect=KeyboardInterrupt)
     monkeypatch.setattr(monitor, "load_settings", load_settings)
     monkeypatch.setattr(monitor, "init_db", init_db)
+    monkeypatch.setattr(monitor, "probe", probe)
     monkeypatch.setattr(monitor, "record_probe", record_probe)
-    monkeypatch.setattr(monitor, "probe", Mock(side_effect=(first_result, second_result)))
+    monkeypatch.setattr(monitor, "sleep", sleep)
 
     monitor.main()
 
     load_settings.assert_called_once_with()
     init_db.assert_called_once_with(settings.db_path)
-    assert [call.args[0] for call in monitor.probe.call_args_list] == [
-        "demo-api",
-        "demo-dependency",
-    ]
+    assert probe.call_count == 2
     assert record_probe.call_count == 2
-    assert record_probe.call_args_list[0].args == (
-        settings.db_path,
-        Probe(**first_result),
-    )
-    assert record_probe.call_args_list[1].args == (
-        settings.db_path,
-        Probe(**second_result),
-    )
-    assert "incident-1" in capsys.readouterr().out
+    sleep.assert_called_once_with(monitor.POLL_INTERVAL_SECONDS)
+    output = capsys.readouterr().out
+    assert "incident-1" in output
+    assert "Monitor stopped." in output

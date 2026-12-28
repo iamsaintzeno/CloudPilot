@@ -1,5 +1,5 @@
 ﻿from datetime import datetime, timezone
-from time import perf_counter
+from time import perf_counter, sleep
 
 import httpx
 
@@ -13,6 +13,7 @@ SERVICE_URLS = {
 }
 TIMEOUT_SECONDS = 1.5
 SLOW_THRESHOLD_MS = 750
+POLL_INTERVAL_SECONDS = 2
 CLIENT = httpx.Client(trust_env=False)
 
 
@@ -63,23 +64,30 @@ def probe(service_id: str) -> dict[str, object]:
     }
 
 
+def check_and_record(db_path: str) -> None:
+    for service_id in SERVICE_URLS:
+        result = probe(service_id)
+        print(result)
+        try:
+            incident = record_probe(db_path, Probe(**result))
+        except Exception:
+            print(f"Database write failed for {service_id}.")
+            continue
+
+        if incident is not None:
+            print(incident)
+
+
 def main() -> None:
     settings = load_settings()
     init_db(settings.db_path)
 
-    api_result = probe("demo-api")
-    print(api_result)
-    api_incident = record_probe(settings.db_path, Probe(**api_result))
-    if api_incident is not None:
-        print(api_incident)
-
-    dependency_result = probe("demo-dependency")
-    print(dependency_result)
-    dependency_incident = record_probe(
-        settings.db_path, Probe(**dependency_result)
-    )
-    if dependency_incident is not None:
-        print(dependency_incident)
+    try:
+        while True:
+            check_and_record(settings.db_path)
+            sleep(POLL_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        print("Monitor stopped.")
 
 
 if __name__ == "__main__":
