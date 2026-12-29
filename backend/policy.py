@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Literal
 from uuid import uuid4
 
 from .diagnosis import validate_diagnosis
@@ -38,9 +39,10 @@ def propose_recovery(
     now: datetime,
     recent_runtime_observations: Sequence[RuntimeObservation] = (),
     existing_proposal: Proposal | None = None,
+    existing_state: Literal["awaiting_approval", "recovering"] = "awaiting_approval",
 ) -> Proposal | None:
     """Build or revalidate a proposal against the same deterministic checks."""
-    expected_state = "awaiting_approval" if existing_proposal is not None else "investigating"
+    expected_state = existing_state if existing_proposal is not None else "investigating"
     if incident.state != expected_state or incident.service_id != "demo-api":
         return None
     if (
