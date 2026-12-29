@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Literal
@@ -109,6 +109,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
     occurred_at TEXT NOT NULL,
     detail_json TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_restart_attempt_per_incident
+    ON audit_events(incident_id) WHERE event_type = 'restart_attempt_started';
 
 INSERT INTO services (id) VALUES ('demo-api'), ('demo-dependency')
 ON CONFLICT (id) DO NOTHING;
@@ -545,6 +548,7 @@ def _evaluate_recovery_proposal(
     at: datetime,
     *,
     existing_proposal: Proposal | None = None,
+    existing_state: Literal["awaiting_approval", "recovering"] = "awaiting_approval",
 ) -> Proposal | None:
     if incident.service_id != "demo-api" or diagnosis.recommended_action == "none":
         return None
@@ -597,6 +601,7 @@ def _evaluate_recovery_proposal(
         snapshot_probe_error_kind=provenance["snapshot_probe_error_kind"],
         now=at,
         existing_proposal=existing_proposal,
+        existing_state=existing_state,
     )
 
 
@@ -765,6 +770,88 @@ def _claimed_incident_id(connection: sqlite3.Connection, action_id: str) -> str 
     return row["incident_id"] if row is not None else None
 
 
+def begin_recovery_execution(
+    db_path: Path | str,
+    claim: ClaimedAction,
+    live_runtime: RuntimeObservation | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Commit the sole execution marker after checking the claim and current facts."""
+    with _write_transaction(db_path) as connection:
+        at = _operation_time(now)
+        action = connection.execute(
+            """
+            SELECT actions.* FROM actions JOIN incidents ON incidents.id = actions.incident_id
+            WHERE actions.id = ? AND actions.incident_id = ? AND actions.claimed_at = ?
+                AND actions.status = 'claimed' AND incidents.state = 'recovering'
+                AND NOT EXISTS (
+                    SELECT 1 FROM audit_events WHERE incident_id = incidents.id
+                        AND event_type = 'restart_attempt_started'
+                )
+            """,
+            (claim.id, claim.incident_id, _storage_timestamp(claim.claimed_at)),
+        ).fetchone()
+        if action is None:
+            return False
+
+        incident = _load_incident(connection, claim.incident_id)
+        failure = _execution_preflight_failure(connection, claim, action, incident, live_runtime, at)
+        timestamp = _storage_timestamp(at)
+        if failure is not None:
+            _complete_claimed_recovery(
+                connection, claim.id, claim.incident_id, "recovering", "failed", timestamp, failure,
+            )
+            return False
+        _write_audit(
+            connection, claim.incident_id, "restart_attempt_started", timestamp,
+            "Private worker authorized one attempt to restart demo-api",
+        )
+        return True
+
+
+def _execution_preflight_failure(
+    connection: sqlite3.Connection,
+    claim: ClaimedAction,
+    action: sqlite3.Row,
+    incident: Incident | None,
+    live_runtime: RuntimeObservation | None,
+    at: datetime,
+) -> str | None:
+    if (
+        claim.type != "restart_demo_api"
+        or action["type"] != claim.type
+        or claim.target != "demo-api"
+        or action["target"] != claim.target
+        or _storage_timestamp(claim.approved_at) != action["approved_at"]
+        or _storage_timestamp(claim.expires_at) != action["expires_at"]
+        or not claim.approved_at <= claim.claimed_at <= at
+        or incident is None
+        or incident.service_id != claim.target
+        or incident.proposal is None
+        or incident.proposal.id != claim.id
+        or incident.proposal.action != claim.type
+        or incident.proposal.target != claim.target
+        or incident.proposal.expires_at != claim.expires_at
+    ):
+        return "Recovery claim does not match the approved demo-api proposal"
+    if claim.expires_at <= at:
+        return "Recovery approval expired before execution"
+    if (
+        live_runtime is None
+        or live_runtime.service_id != claim.target
+        or live_runtime.state != "exited"
+        or not timedelta(0) <= at - live_runtime.observed_at <= FRESHNESS
+    ):
+        return "Live Docker inspection could not confirm the exited demo-api container"
+    if incident.diagnosis is None or _evaluate_recovery_proposal(
+        connection, incident, incident.diagnosis, at,
+        existing_proposal=incident.proposal, existing_state="recovering",
+    ) is None:
+        return "Current observations no longer support recovery of the same failure episode"
+    return None
+
+
 def mark_recovery_verifying(
     db_path: Path | str, action_id: str, *, now: datetime | None = None
 ) -> Incident | None:
@@ -784,11 +871,13 @@ def finish_recovery(
     *,
     verification: Verification | None = None,
     now: datetime | None = None,
+    failure_detail: str | None = None,
+    verification_deadline: float | None = None,
 ) -> Incident | None:
     """Record execution failure or the outcome of verification for a claimed action."""
     if verification is None:
         expected, state = "recovering", "failed"
-        detail = "Recovery execution failed before verification"
+        detail = failure_detail or "Recovery execution failed before verification"
     elif verification.healthy:
         if verification.checks < 3:
             return None
@@ -799,13 +888,43 @@ def finish_recovery(
         detail = "Recovery did not pass health verification"
     with _write_transaction(db_path) as connection:
         incident_id = _claimed_incident_id(connection, action_id)
-        if incident_id is None or not _change_incident(
-            connection, incident_id, expected, state, _storage_timestamp(_operation_time(now)),
-            detail=detail, verification=verification,
-        ):
+        if incident_id is None:
             return None
-        _finish_action(connection, action_id, state, detail)
-        return _load_incident(connection, incident_id)
+        at = _operation_time(now)
+        if (
+            verification is not None
+            and verification.healthy
+            and verification_deadline is not None
+            and monotonic() >= verification_deadline
+        ):
+            state = "failed"
+            detail = "Recovery verification deadline elapsed before persistence"
+            verification = Verification(
+                healthy=False, checks=verification.checks, checked_at=at, detail=detail,
+            )
+        return _complete_claimed_recovery(
+            connection, action_id, incident_id, expected, state, _storage_timestamp(at),
+            detail, verification=verification,
+        )
+
+
+def _complete_claimed_recovery(
+    connection: sqlite3.Connection,
+    action_id: str,
+    incident_id: str,
+    expected: Literal["recovering", "verifying"],
+    state: Literal["recovered", "failed"],
+    at: str,
+    detail: str,
+    *,
+    verification: Verification | None = None,
+) -> Incident | None:
+    if not _change_incident(
+        connection, incident_id, expected, state, at, detail=detail, verification=verification,
+    ):
+        return None
+    _finish_action(connection, action_id, state, detail)
+    return _load_incident(connection, incident_id)
 
 
 def _finish_action(
