@@ -36,13 +36,13 @@ def client(db_path):
         yield test_client
 
 
-def detect_incident(path, service_id="demo-api", *, evidence=()):
+def detect_incident(path, service_id="demo-api", *, evidence=(), at=NOW):
     for seconds in (-4, -2, 0):
         incident = db.record_probe(
             path,
             Probe(
                 service_id=service_id,
-                observed_at=NOW + timedelta(seconds=seconds),
+                observed_at=at + timedelta(seconds=seconds),
                 status_code=None,
                 latency_ms=None,
                 healthy=False,
@@ -183,20 +183,27 @@ def test_other_origins_receive_no_cors_permission(client, origin):
     assert "access-control-allow-origin" not in preflight.headers
 
 
-def test_only_investigation_mutation_is_exposed(client):
+def test_frozen_routes_and_mutation_request_contracts(client):
     paths = client.get("/openapi.json").json()["paths"]
     assert set(paths) == {
         "/health", "/api/v1/services", "/api/v1/incidents",
         "/api/v1/incidents/{id}", "/api/v1/incidents/{id}/report",
         "/api/v1/incidents/{id}/investigate",
+        "/api/v1/incidents/{id}/approve", "/api/v1/incidents/{id}/reject",
     }
     operation = paths.pop("/api/v1/incidents/{id}/investigate")["post"]
     assert operation["requestBody"]["required"] is True
     assert operation["requestBody"]["content"]["application/json"]["schema"]["additionalProperties"] is False
     assert set(operation["responses"]) == {"202", "403", "404", "409", "422", "503"}
+    for name, success in (("approve", "202"), ("reject", "200")):
+        decision = paths.pop(f"/api/v1/incidents/{{id}}/{name}")["post"]
+        request = decision["requestBody"]
+        assert request["required"] is True
+        schema = request["content"]["application/json"]["schema"]
+        assert schema["required"] == ["proposal_id"]
+        assert schema["additionalProperties"] is False
+        assert set(decision["responses"]) == {success, "403", "404", "409", "422", "503"}
     assert all(set(methods) == {"get"} for methods in paths.values())
-    for operation in ("approve", "reject"):
-        assert client.post(f"/api/v1/incidents/some-id/{operation}", json={}).status_code == 404
 
 
 def test_startup_resolves_an_abandoned_investigation(db_path):
@@ -421,8 +428,10 @@ def test_stub_recommendation_is_saved_without_creating_proposal(client, db_path)
     assert saved["proposal"] is None
 
 
-def test_investigation_persists_policy_proposal_with_fresh_trusted_facts(client, db_path, monkeypatch):
-    monkeypatch.setattr(db, "_operation_time", lambda now: NOW if now is None else now)
+@pytest.fixture
+def pending_proposal(client, db_path, monkeypatch):
+    clock = [NOW]
+    monkeypatch.setattr(db, "_operation_time", lambda now: clock[0] if now is None else now)
     db.record_probe(db_path, Probe(
         service_id="demo-dependency", observed_at=NOW, healthy=True,
         status_code=200, latency_ms=5, error_kind=None,
@@ -443,6 +452,11 @@ def test_investigation_persists_policy_proposal_with_fresh_trusted_facts(client,
     incident = detect_incident(db_path, evidence=evidence)
     assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
     report = wait_for_report(client, incident.id, state="awaiting_approval")
+    return report, clock
+
+
+def test_investigation_persists_policy_proposal_with_fresh_trusted_facts(pending_proposal, db_path):
+    report, _ = pending_proposal
     assert report["incident"]["proposal"] == {
         "id": report["incident"]["proposal"]["id"],
         "action": "restart_demo_api",
@@ -451,6 +465,220 @@ def test_investigation_persists_policy_proposal_with_fresh_trusted_facts(client,
     }
     assert report["audit"][-1]["event_type"] == "awaiting_approval"
     assert db.claim_recovery_action(db_path, now=NOW) is None
+
+
+def approval_context(pending_proposal):
+    report, clock = pending_proposal
+    incident = report["incident"]
+    return f"/api/v1/incidents/{incident['id']}", {"proposal_id": incident["proposal"]["id"]}, clock
+
+
+def queued_actions(path):
+    with closing(db.connect(path)) as connection:
+        return [dict(row) for row in connection.execute("SELECT * FROM actions")]
+
+
+@pytest.mark.parametrize(("decision", "status", "state"), [
+    ("approve", 202, "approved"),
+    ("reject", 200, "needs_review"),
+])
+def test_proposal_decision_returns_saved_incident_and_audit(
+    client, db_path, pending_proposal, decision, status, state,
+):
+    path, body, _ = approval_context(pending_proposal)
+    origin = "http://localhost:5173"
+    response = client.post(f"{path}/{decision}", json=body, headers={"Origin": origin})
+    assert response.status_code == status
+    assert response.headers["access-control-allow-origin"] == origin
+    saved = response.json()
+    assert saved["state"] == state
+    assert saved["proposal"] == pending_proposal[0]["incident"]["proposal"]
+    report = client.get(f"{path}/report").json()
+    assert report["incident"] == saved
+    event = report["audit"][-1]
+    assert event["event_type"] == ("approved" if decision == "approve" else "rejected")
+    assert event["detail"] == (
+        "Human approval received" if decision == "approve" else "Human rejected the proposal"
+    )
+    if decision == "approve":
+        action, = queued_actions(db_path)
+        assert (action["id"], action["incident_id"], action["type"], action["target"]) == (
+            body["proposal_id"], saved["id"], "restart_demo_api", "demo-api",
+        )
+        assert (action["status"], action["claimed_at"], action["result_json"]) == ("approved", None, None)
+        assert datetime.fromisoformat(action["expires_at"]) == datetime.fromisoformat(saved["proposal"]["expires_at"])
+    else:
+        assert queued_actions(db_path) == []
+    for operation in ("approve", "reject"):
+        assert client.post(f"{path}/{operation}", json=body).status_code == 409
+    assert client.get(f"{path}/report").json() == report
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_proposal_decision_errors_for_missing_ids_mismatch_and_wrong_state(
+    client, db_path, pending_proposal, decision,
+):
+    path, body, clock = approval_context(pending_proposal)
+    unknown = client.post(f"/api/v1/incidents/missing/{decision}", json=body)
+    assert (unknown.status_code, unknown.json()) == (404, {"detail": "Incident not found"})
+    assert client.post(f"{path}/{decision}", json={"proposal_id": str(uuid4())}).status_code == 409
+    clock[0] = NOW + timedelta(seconds=6)
+    other = detect_incident(db_path, "demo-dependency", at=clock[0])
+    assert client.post(f"/api/v1/incidents/{other.id}/{decision}", json=body).status_code == 409
+    assert client.get(f"{path}/report").json() == pending_proposal[0]
+    assert queued_actions(db_path) == []
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+@pytest.mark.parametrize(("headers", "content", "status"), [
+    ({"Origin": "http://localhost:5174", "Content-Type": "application/json"}, "{", 403),
+    ({"Origin": "null", "Content-Type": "application/json"}, "{}", 403),
+    ({"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"}, "{}", 403),
+    ({"Content-Type": "text/plain"}, "{}", 422),
+    ({}, "{}", 422),
+    ({"Content-Type": "application/json"}, "{}", 422),
+    ({"Content-Type": "application/json"}, '{"proposal_id":""}', 422),
+    ({"Content-Type": "application/json"}, '{"proposal_id":42}', 422),
+    ({"Content-Type": "application/json"}, '{"proposal_id":"x","private-input":"secret"}', 422),
+    ({"Content-Type": "application/json"}, "{", 422),
+])
+def test_proposal_decision_rejects_invalid_request_before_writes(
+    client, db_path, pending_proposal, decision, headers, content, status,
+):
+    path, _, _ = approval_context(pending_proposal)
+    response = client.post(f"{path}/{decision}", headers=headers, content=content)
+    assert response.status_code == status
+    assert isinstance(response.json()["detail"], str)
+    assert "private-input" not in response.text and "secret" not in response.text
+    assert client.get(f"{path}/report").json() == pending_proposal[0]
+    assert queued_actions(db_path) == []
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_matching_pending_proposal_expires_at_deadline_once(client, db_path, pending_proposal, decision):
+    path, body, clock = approval_context(pending_proposal)
+    clock[0] = datetime.fromisoformat(pending_proposal[0]["incident"]["proposal"]["expires_at"])
+    assert client.post(f"{path}/{decision}", json=body).status_code == 409
+    assert client.post(f"{path}/{decision}", json=body).status_code == 409
+    report = client.get(f"{path}/report").json()
+    assert report["incident"]["state"] == "needs_review"
+    assert [event["event_type"] for event in report["audit"]].count("expired") == 1
+    assert queued_actions(db_path) == []
+
+
+def record_status(path, service_id, at, *, healthy):
+    db.record_probe(path, Probe(
+        service_id=service_id, observed_at=at, healthy=healthy,
+        status_code=200 if healthy else None, latency_ms=5,
+        error_kind=None if healthy else "connection_error",
+    ))
+
+
+def record_runtime(path, at, state):
+    db.save_runtime_observation(path, RuntimeObservation(
+        service_id="demo-api", observed_at=at, state=state, logs=[],
+    ))
+
+
+@pytest.mark.parametrize("condition", [
+    "recovered", "refailed", "dependency_unhealthy", "api_stale", "dependency_stale",
+    "runtime_stale", "runtime_running", "runtime_interrupted", "unsupported_diagnosis", "legacy",
+])
+def test_approval_rechecks_current_policy_even_for_a_valid_proposal(
+    client, db_path, pending_proposal, condition,
+):
+    path, body, clock = approval_context(pending_proposal)
+    clock[0] = NOW + timedelta(seconds=8)
+    if condition == "refailed":
+        record_status(db_path, "demo-api", NOW + timedelta(seconds=1), healthy=True)
+    if condition == "runtime_interrupted":
+        record_runtime(db_path, NOW + timedelta(seconds=1), "unknown")
+    for seconds in (2, 4, 6, 8):
+        at = NOW + timedelta(seconds=seconds)
+        if condition != "api_stale":
+            record_status(db_path, "demo-api", at, healthy=condition == "recovered")
+        if condition != "dependency_stale":
+            record_status(db_path, "demo-dependency", at, healthy=condition != "dependency_unhealthy")
+        if condition != "runtime_stale":
+            record_runtime(db_path, at, "running" if condition == "runtime_running" else "exited")
+    if condition in {"unsupported_diagnosis", "legacy"}:
+        incident = pending_proposal[0]["incident"]
+        with closing(db.connect(db_path)) as connection, connection:
+            if condition == "legacy":
+                connection.execute(
+                    "UPDATE incidents SET snapshot_collected_at = NULL WHERE id = ?", (incident["id"],)
+                )
+            else:
+                diagnosis = {**incident["diagnosis"], "evidence_ids": ["fabricated"]}
+                connection.execute(
+                    "UPDATE incidents SET diagnosis_json = ? WHERE id = ?",
+                    (json.dumps(diagnosis), incident["id"]),
+                )
+
+    assert client.post(f"{path}/approve", json=body).status_code == 409
+    latest = client.get(f"{path}/report").json()
+    assert latest["incident"]["state"] == "awaiting_approval"
+    assert latest["audit"] == pending_proposal[0]["audit"]
+    assert queued_actions(db_path) == []
+
+
+def test_approval_accepts_fresh_corroboration_without_extending_proposal(client, db_path, pending_proposal):
+    path, body, clock = approval_context(pending_proposal)
+    for seconds in (2, 4, 6, 8):
+        at = NOW + timedelta(seconds=seconds)
+        record_status(db_path, "demo-api", at, healthy=False)
+        record_status(db_path, "demo-dependency", at, healthy=True)
+        record_runtime(db_path, at, "exited")
+    clock[0] = at
+    response = client.post(f"{path}/approve", json=body)
+    assert response.status_code == 202
+    assert response.json()["proposal"] == pending_proposal[0]["incident"]["proposal"]
+    action, = queued_actions(db_path)
+    assert datetime.fromisoformat(action["approved_at"]) == at
+    assert datetime.fromisoformat(action["expires_at"]) == NOW + timedelta(seconds=120)
+
+
+@pytest.mark.parametrize("decisions", [
+    ["approve", "approve", "approve", "approve"],
+    ["approve", "reject", "approve", "reject"],
+])
+def test_concurrent_http_decisions_have_one_winner(client, db_path, pending_proposal, decisions):
+    path, body, _ = approval_context(pending_proposal)
+    start = Barrier(len(decisions))
+
+    def send(decision):
+        start.wait(timeout=5)
+        return client.post(f"{path}/{decision}", json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=len(decisions)) as executor:
+        statuses = list(executor.map(send, decisions))
+    assert statuses.count(409) == len(decisions) - 1
+    report = client.get(f"{path}/report").json()
+    if 202 in statuses:
+        assert report["incident"]["state"] == "approved"
+        assert report["audit"][-1]["event_type"] == "approved"
+        assert len(queued_actions(db_path)) == 1
+    else:
+        assert 200 in statuses
+        assert report["incident"]["state"] == "needs_review"
+        assert report["audit"][-1]["event_type"] == "rejected"
+        assert queued_actions(db_path) == []
+    assert len(report["audit"]) == len(pending_proposal[0]["audit"]) + 1
+
+
+def test_action_insert_failure_returns_503_and_rolls_back_approval(client, db_path, pending_proposal):
+    path, body, _ = approval_context(pending_proposal)
+    with closing(db.connect(db_path)) as connection, connection:
+        connection.execute(
+            """
+            CREATE TRIGGER fail_approval_enqueue BEFORE INSERT ON actions
+            BEGIN SELECT RAISE(ABORT, 'private database details'); END
+            """
+        )
+    response = client.post(f"{path}/approve", json=body)
+    assert (response.status_code, response.json()) == (503, {"detail": "Database unavailable"})
+    assert client.get(f"{path}/report").json() == pending_proposal[0]
+    assert queued_actions(db_path) == []
 
 
 @pytest.mark.parametrize("failure", ["exception", "timeout", "unknown_evidence"])

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from backend import db
 from backend.db import (
     approve_action,
     claim_investigation,
@@ -22,57 +23,71 @@ from backend.db import (
     mark_recovery_verifying,
     record_probe,
     resolve_interrupted_jobs,
+    save_runtime_observation,
 )
-from backend.schemas import Diagnosis, Probe, Proposal, Verification
+from backend.schemas import Diagnosis, EvidenceItem, Probe, Proposal, RuntimeObservation, Verification
 
 
 NOW = datetime(2026, 12, 28, 9, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def db_path(tmp_path):
+def db_path(tmp_path, monkeypatch):
     path = tmp_path / "cloudpilot.db"
+    monkeypatch.setattr(db, "_operation_time", lambda now: NOW if now is None else now)
     init_db(path)
     return path
 
 
-def create_incident(path, service_id="demo-api"):
+def create_incident(path, service_id="demo-api", *, evidence=(), at=NOW):
     for seconds in (-3, -2, -1):
         incident = record_probe(
             path,
             Probe(
                 service_id=service_id,
-                observed_at=NOW + timedelta(seconds=seconds),
+                observed_at=at + timedelta(seconds=seconds),
                 status_code=None,
                 latency_ms=None,
                 healthy=False,
                 error_kind="connection_error",
             ),
+            evidence=evidence,
         )
     assert incident is not None
     return incident
 
 
 def prepare_proposal(path):
-    incident = create_incident(path)
-    assert claim_investigation(path, incident.id, now=NOW).state == "investigating"
-    proposal = Proposal(
-        id=str(uuid4()),
-        action="restart_demo_api",
-        target="demo-api",
-        expires_at=NOW + timedelta(seconds=120),
+    record_probe(path, Probe(
+        service_id="demo-dependency", observed_at=NOW, healthy=True,
+        status_code=200, latency_ms=2, error_kind=None,
+    ))
+    save_runtime_observation(path, RuntimeObservation(
+        service_id="demo-api", state="exited", observed_at=NOW, logs=[],
+    ))
+    evidence = (
+        EvidenceItem(
+            id=str(uuid4()), kind="probe", service_id="demo-api",
+            observed_at=NOW - timedelta(seconds=1), message="Connection refused",
+        ),
+        EvidenceItem(
+            id=str(uuid4()), kind="runtime", service_id="demo-api",
+            observed_at=NOW, message="Container exited",
+        ),
     )
+    incident = create_incident(path, evidence=evidence)
+    assert claim_investigation(path, incident.id, now=NOW).state == "investigating"
     saved = finish_investigation(
-        path, incident.id, diagnosis_for(incident), proposal=proposal, now=NOW
+        path, incident.id, diagnosis_for(incident), apply_recovery_policy=True, now=NOW
     )
     assert saved.state == "awaiting_approval"
-    return saved, proposal
+    return saved, saved.proposal
 
 
 def diagnosis_for(incident):
     return Diagnosis(
         suspected_cause="Demo API exited",
-        evidence_ids=[incident.evidence[0].id],
+        evidence_ids=[item.id for item in incident.evidence],
         certainty="supported",
         recommended_action="restart_demo_api",
         source="stub",
@@ -150,9 +165,7 @@ def test_proposal_rejects_wrong_id_and_expires_at_deadline(db_path):
     assert dismiss_proposal(db_path, incident.id, proposal.id, reason="expired", now=NOW) is None
     assert approve_action(db_path, incident.id, proposal.id, now=proposal.expires_at) is None
     assert claim_recovery_action(db_path, now=NOW) is None
-    saved = dismiss_proposal(
-        db_path, incident.id, proposal.id, reason="expired", now=proposal.expires_at
-    )
+    saved = get_incident(db_path, incident.id)
     assert saved.state == "needs_review"
     assert action_row(db_path) is None
     assert audit_types(db_path, incident.id)[-1] == "expired"
@@ -349,13 +362,14 @@ def test_worker_restart_fails_only_inflight_recovery_without_replay(db_path, job
     claim_recovery_action(db_path, now=NOW)
     if job_state == "verifying":
         mark_recovery_verifying(db_path, proposal.id, now=NOW)
-    dependency_incident = create_incident(db_path, "demo-dependency")
-    claim_investigation(db_path, dependency_incident.id, now=NOW)
+    restart_at = NOW + timedelta(seconds=4)
+    dependency_incident = create_incident(db_path, "demo-dependency", at=restart_at)
+    claim_investigation(db_path, dependency_incident.id, now=restart_at)
 
     init_db(db_path)
     assert get_incident(db_path, incident.id).state == job_state
-    assert resolve_interrupted_jobs(db_path, job="recovery", now=NOW) == 1
-    assert resolve_interrupted_jobs(db_path, job="recovery", now=NOW) == 0
+    assert resolve_interrupted_jobs(db_path, job="recovery", now=restart_at) == 1
+    assert resolve_interrupted_jobs(db_path, job="recovery", now=restart_at) == 0
     assert get_incident(db_path, incident.id).state == "failed"
     assert get_incident(db_path, dependency_incident.id).state == "investigating"
     action = action_row(db_path)
@@ -366,8 +380,8 @@ def test_worker_restart_fails_only_inflight_recovery_without_replay(db_path, job
     assert claim_recovery_action(db_path, now=NOW) is None
     assert mark_recovery_verifying(db_path, proposal.id, now=NOW) is None
 
-    assert resolve_interrupted_jobs(db_path, job="investigation", now=NOW) == 1
-    assert resolve_interrupted_jobs(db_path, job="investigation", now=NOW) == 0
+    assert resolve_interrupted_jobs(db_path, job="investigation", now=restart_at) == 1
+    assert resolve_interrupted_jobs(db_path, job="investigation", now=restart_at) == 0
     assert get_incident(db_path, dependency_incident.id).state == "needs_review"
     assert audit_types(db_path, dependency_incident.id)[-1] == "investigation_interrupted"
 
