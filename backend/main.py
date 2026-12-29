@@ -28,6 +28,7 @@ from .schemas import (
     IncidentList,
     IncidentReport,
     InvestigateRequest,
+    ProposalDecisionRequest,
     ServiceId,
     ServiceList,
 )
@@ -136,7 +137,7 @@ def incident_report(id: str, request: Request) -> IncidentReport:
     return report
 
 
-async def _validate_investigation_request(request: Request) -> None:
+def _require_mutation_headers(request: Request) -> None:
     origins = request.headers.getlist("origin")
     allowed_origins = set(_FRONTEND_ORIGINS)
     if request.url.hostname in {"127.0.0.1", "localhost", "::1"}:
@@ -149,6 +150,10 @@ async def _validate_investigation_request(request: Request) -> None:
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type != "application/json":
         raise HTTPException(status_code=422, detail="Expected Content-Type application/json")
+
+
+async def _validate_investigation_request(request: Request) -> None:
+    _require_mutation_headers(request)
     try:
         InvestigateRequest.model_validate_json(await request.body())
     except ValidationError:
@@ -196,6 +201,58 @@ async def investigate(
         if busy and saved.state == "detected":
             raise HTTPException(status_code=503, detail="Investigation worker busy")
         raise HTTPException(status_code=409, detail="Incident is not in the detected state")
+
+
+_PROPOSAL_RESPONSES = {
+    403: {"description": "Origin not allowed"},
+    404: {"description": "Incident not found"},
+    409: {"description": "Proposal is no longer valid for this operation"},
+    422: {"description": "Expected a JSON object with proposal_id"},
+}
+_PROPOSAL_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": ProposalDecisionRequest.model_json_schema()}},
+    },
+}
+
+
+async def _read_proposal_decision(request: Request) -> ProposalDecisionRequest:
+    _require_mutation_headers(request)
+    try:
+        return ProposalDecisionRequest.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Expected a JSON object with proposal_id") from None
+
+
+async def _proposal_result(result: Incident | None, path: Path, incident_id: str) -> Incident:
+    if result is not None:
+        return result
+    if await run_in_threadpool(db.get_incident, path, incident_id) is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    raise HTTPException(status_code=409, detail="Proposal is no longer valid for this operation")
+
+
+@router.post(
+    "/incidents/{id}/approve", status_code=202,
+    responses=_PROPOSAL_RESPONSES, openapi_extra=_PROPOSAL_BODY,
+)
+async def approve(id: str, request: Request) -> Incident:
+    decision = await _read_proposal_decision(request)
+    path = request.app.state.db_path
+    result = await run_in_threadpool(db.approve_action, path, id, decision.proposal_id)
+    return await _proposal_result(result, path, id)
+
+
+@router.post(
+    "/incidents/{id}/reject", status_code=200,
+    responses=_PROPOSAL_RESPONSES, openapi_extra=_PROPOSAL_BODY,
+)
+async def reject(id: str, request: Request) -> Incident:
+    decision = await _read_proposal_decision(request)
+    path = request.app.state.db_path
+    result = await run_in_threadpool(db.dismiss_proposal, path, id, decision.proposal_id, reason="rejected")
+    return await _proposal_result(result, path, id)
 
 
 app.include_router(router)

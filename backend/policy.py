@@ -37,14 +37,20 @@ def propose_recovery(
     snapshot_probe_error_kind: str,
     now: datetime,
     recent_runtime_observations: Sequence[RuntimeObservation] = (),
+    existing_proposal: Proposal | None = None,
 ) -> Proposal | None:
-    """Return the sole permitted proposal if current facts corroborate the cited evidence."""
-    if incident.state != "investigating" or incident.service_id != "demo-api":
+    """Build or revalidate a proposal against the same deterministic checks."""
+    expected_state = "awaiting_approval" if existing_proposal is not None else "investigating"
+    if incident.state != expected_state or incident.service_id != "demo-api":
         return None
     if (
         now.utcoffset() != timedelta(0)
         or collected_at.utcoffset() != timedelta(0)
         or not incident.created_at <= collected_at <= now
+    ):
+        return None
+    if existing_proposal is not None and (
+        incident.proposal != existing_proposal or existing_proposal.expires_at <= now
     ):
         return None
 
@@ -136,7 +142,7 @@ def propose_recovery(
             ):
                 return None
 
-    return Proposal(
+    return existing_proposal or Proposal(
         id=str(uuid4()),
         action="restart_demo_api",
         target="demo-api",

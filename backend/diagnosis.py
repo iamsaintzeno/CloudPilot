@@ -47,7 +47,7 @@ example-ok = dependency healthy.
 Output: {"suspected_cause":"Unknown","evidence_ids":["example-timeout","example-unknown","example-ok"],"certainty":"uncertain","recommended_action":"none","summary":"The API probe timed out. The runtime state was unknown. The dependency was healthy."}
 
 Use the evidence in the current input. An unknown runtime state never establishes an exit."""
-_FAILED_API_PROBES = {"connection refused", "probe reported connection_error"}
+_FAILED_API_PROBES = {"connection refused", "probe reported connection_error", "probe reported timeout"}
 _EXITED_RUNTIME = {"container exited", "exited"}
 _HEALTHY_DEPENDENCY = {"healthy", "dependency healthy", "probe reported healthy"}
 

@@ -503,10 +503,7 @@ def finish_investigation(
         at = _operation_time(now)
         row = connection.execute(
             """
-            SELECT incidents.service_id, incidents.snapshot_collected_at,
-                incidents.failure_episode_started_at, incidents.snapshot_probe_error_kind,
-                services.last_observed_healthy,
-                services.failure_episode_started_at AS current_failure_episode
+            SELECT incidents.service_id, services.last_observed_healthy
             FROM incidents JOIN services ON services.id = incidents.service_id
             WHERE incidents.id = ? AND incidents.state = 'investigating'
             """,
@@ -515,7 +512,9 @@ def finish_investigation(
         if row is None:
             return None
         if apply_recovery_policy and not row["last_observed_healthy"]:
-            proposal = _evaluate_investigation_proposal(connection, incident_id, diagnosis, at, row)
+            incident = _load_incident(connection, incident_id)
+            if incident is not None:
+                proposal = _evaluate_recovery_proposal(connection, incident, diagnosis, at)
         if row["last_observed_healthy"]:
             proposal = None
             detail = "Service returned to health without a CloudPilot action"
@@ -539,22 +538,33 @@ def finish_investigation(
         return _load_incident(connection, incident_id)
 
 
-def _evaluate_investigation_proposal(
+def _evaluate_recovery_proposal(
     connection: sqlite3.Connection,
-    incident_id: str,
+    incident: Incident,
     diagnosis: Diagnosis,
     at: datetime,
-    provenance: sqlite3.Row,
+    *,
+    existing_proposal: Proposal | None = None,
 ) -> Proposal | None:
+    if incident.service_id != "demo-api" or diagnosis.recommended_action == "none":
+        return None
+    provenance = connection.execute(
+        """
+        SELECT incidents.snapshot_collected_at, incidents.failure_episode_started_at,
+            incidents.snapshot_probe_error_kind,
+            services.failure_episode_started_at AS current_failure_episode
+        FROM incidents JOIN services ON services.id = incidents.service_id
+        WHERE incidents.id = ?
+        """,
+        (incident.id,),
+    ).fetchone()
     if (
-        provenance["snapshot_collected_at"] is None
+        provenance is None
+        or provenance["snapshot_collected_at"] is None
         or provenance["failure_episode_started_at"] is None
         or provenance["failure_episode_started_at"] != provenance["current_failure_episode"]
         or provenance["snapshot_probe_error_kind"] is None
     ):
-        return None
-    incident = _load_incident(connection, incident_id)
-    if incident is None or incident.service_id != "demo-api" or diagnosis.recommended_action == "none":
         return None
     collected_at = datetime.fromisoformat(provenance["snapshot_collected_at"])
     service_rows = connection.execute(
@@ -586,6 +596,7 @@ def _evaluate_investigation_proposal(
         collected_at=collected_at,
         snapshot_probe_error_kind=provenance["snapshot_probe_error_kind"],
         now=at,
+        existing_proposal=existing_proposal,
     )
 
 
@@ -605,16 +616,25 @@ def _pending_proposal(
 def approve_action(
     db_path: Path | str, incident_id: str, proposal_id: str, *, now: datetime | None = None
 ) -> Incident | None:
-    """Persist human approval and enqueue its saved proposal in the same transaction.
-
-    The caller is responsible for the policy check of current evidence.
-    """
+    """Revalidate current evidence, record approval and enqueue the saved proposal atomically."""
     with _write_transaction(db_path) as connection:
         at = _operation_time(now)
         proposal = _pending_proposal(connection, incident_id, proposal_id)
-        if proposal is None or proposal.expires_at <= at:
+        if proposal is None:
             return None
         timestamp = _storage_timestamp(at)
+        if proposal.expires_at <= at:
+            _dismiss_pending_proposal(connection, incident_id, "expired", timestamp)
+            return None
+        incident = _load_incident(connection, incident_id)
+        if (
+            incident is None
+            or incident.diagnosis is None
+            or _evaluate_recovery_proposal(
+                connection, incident, incident.diagnosis, at, existing_proposal=proposal
+            ) is None
+        ):
+            return None
         if not _change_incident(
             connection, incident_id, "awaiting_approval", "approved", timestamp,
             detail="Human approval received",
@@ -642,20 +662,28 @@ def dismiss_proposal(
     now: datetime | None = None,
 ) -> Incident | None:
     """Move a pending proposal to review on explicit rejection or expiry."""
-    details = {"rejected": "Human rejected the proposal", "expired": "Recovery proposal expired"}
-    if reason not in details:
+    if reason not in {"rejected", "expired"}:
         raise ValueError("Proposal dismissal reason must be rejected or expired")
     with _write_transaction(db_path) as connection:
         at = _operation_time(now)
         proposal = _pending_proposal(connection, incident_id, proposal_id)
-        if proposal is None or (proposal.expires_at <= at) != (reason == "expired"):
+        if proposal is None:
             return None
-        if not _change_incident(
-            connection, incident_id, "awaiting_approval", "needs_review", _storage_timestamp(at),
-            detail=details[reason], event_type=reason,
-        ):
+        decision = "expired" if proposal.expires_at <= at else "rejected"
+        if reason == "expired" and decision != "expired":
             return None
-        return _load_incident(connection, incident_id)
+        changed = _dismiss_pending_proposal(connection, incident_id, decision, _storage_timestamp(at))
+        return _load_incident(connection, incident_id) if changed and reason == decision else None
+
+
+def _dismiss_pending_proposal(
+    connection: sqlite3.Connection, incident_id: str, reason: Literal["rejected", "expired"], at: str
+) -> bool:
+    detail = "Human rejected the proposal" if reason == "rejected" else "Recovery proposal expired"
+    return _change_incident(
+        connection, incident_id, "awaiting_approval", "needs_review", at,
+        detail=detail, event_type=reason,
+    )
 
 
 def claim_recovery_action(
