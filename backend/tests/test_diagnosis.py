@@ -57,6 +57,19 @@ def test_stub_is_deterministic_and_uses_only_snapshot_ids(crash_evidence):
     assert result.summary.startswith("Stub:")
 
 
+def test_stub_supports_timeout_with_corroborated_exit_and_healthy_dependency():
+    evidence = (
+        item("timeout", "probe", "Probe reported timeout"),
+        item("exit", "runtime", "Container exited"),
+        item("dep", "dependency", "Dependency healthy", service_id="demo-dependency"),
+    )
+    result = diagnose(evidence)
+    assert result.source == "stub"
+    assert result.certainty == "supported"
+    assert result.recommended_action == "restart_demo_api"
+    assert result.evidence_ids == ["timeout", "exit"]
+
+
 def test_validator_assigns_source_from_adapter_metadata(response, crash_evidence):
     result = validate_diagnosis(json.dumps(response).encode("utf-8"), crash_evidence, source="stub")
     assert result.model_dump() == {**response, "source": "stub"}
@@ -117,7 +130,7 @@ def test_missing_field_and_oversized_output_fall_back(response, crash_evidence):
         (item("probe", "probe", "Connection refused"), item("log", "log", "Container exited")),
         (
             item("timeout", "probe", "Probe reported timeout"),
-            item("exit", "runtime", "Container exited"),
+            item("runtime", "runtime", "runtime unknown"),
         ),
         (
             item("probe", "probe", "Connection refused"),
