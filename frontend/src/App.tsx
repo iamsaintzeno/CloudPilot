@@ -1,3 +1,6 @@
+import { ReportSection } from "./components/ReportSection";
+import { EvidenceList } from "./components/EvidenceList";
+import { StatusCard } from "./components/StatusCard";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
@@ -39,126 +42,12 @@ function formatTimestamp(timestamp: string | null): string {
   return Number.isNaN(date.getTime()) ? timestamp : date.toLocaleString();
 }
 
-function getHealthLabel(healthy: boolean | null): string {
-  if (healthy === true) return "Healthy";
-  if (healthy === false) return "Unhealthy";
-  return "Unknown";
-}
-
 function formatDuration(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   const remainingSeconds = seconds % 60;
   return minutes > 0
     ? `${minutes}m ${remainingSeconds}s`
     : `${remainingSeconds}s`;
-}
-
-function StatusCard({ service }: { service: ServiceStatus }) {
-  const healthLabel = getHealthLabel(service.healthy);
-  const healthClass = service.healthy === null
-    ? "unknown"
-    : service.healthy
-      ? "healthy"
-      : "unhealthy";
-
-  return (
-    <article className="service-card" aria-labelledby={`service-${service.id}`}>
-      <div className="service-card__topline">
-        <h3 id={`service-${service.id}`}>{service.id}</h3>
-        <span className={`health-pill health-pill--${healthClass}`}>
-          <span className="health-pill__dot" aria-hidden="true" />
-          {healthLabel}
-        </span>
-      </div>
-      <dl className="service-card__facts">
-        <div>
-          <dt>Latency</dt>
-          <dd>{service.latency_ms === null ? "Unknown" : `${service.latency_ms} ms`}</dd>
-        </div>
-        <div>
-          <dt>Last probe</dt>
-          <dd>{formatTimestamp(service.observed_at)}</dd>
-        </div>
-        <div>
-          <dt>Consecutive failures</dt>
-          <dd>{service.consecutive_failures}</dd>
-        </div>
-        <div>
-          <dt>HTTP status</dt>
-          <dd>{service.status_code === null ? "Unknown" : service.status_code}</dd>
-        </div>
-      </dl>
-      {service.error_kind !== null && (
-        <p className="service-card__error">Latest probe: {service.error_kind.replaceAll("_", " ")}</p>
-      )}
-    </article>
-  );
-}
-
-function EvidenceSection({ incident }: { incident: Incident }) {
-  if (incident.evidence.length === 0) {
-    return <p className="muted-copy">No evidence is attached to this incident.</p>;
-  }
-
-  return (
-    <ol className="evidence-list">
-      {incident.evidence.map((item) => (
-        <li className="evidence-item" key={item.id}>
-          <div className="evidence-item__heading">
-            <span className="evidence-kind">{item.kind}</span>
-            <time dateTime={item.observed_at}>{formatTimestamp(item.observed_at)}</time>
-          </div>
-          <p>{item.message}</p>
-          <code>{item.id}</code>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function ReportSection({ report }: { report: IncidentReportResponse }) {
-  return (
-    <section className="report-panel" aria-labelledby="report-heading">
-      <div className="section-heading section-heading--compact">
-        <div>
-          <p className="eyebrow">Incident history</p>
-          <h3 id="report-heading">Report and audit</h3>
-        </div>
-        <span className={`state-badge state-badge--${report.incident.state}`}>
-          {report.incident.state.replaceAll("_", " ")}
-        </span>
-      </div>
-      {report.incident.verification !== null && (
-        <div className="verification-card">
-          <p className="eyebrow">Verification returned by API</p>
-          <p className="verification-card__result">
-            {report.incident.verification.healthy ? "Healthy" : "Unhealthy"}
-            <span>{report.incident.verification.checks} checks</span>
-          </p>
-          <p>{report.incident.verification.detail}</p>
-          <time dateTime={report.incident.verification.checked_at}>
-            {formatTimestamp(report.incident.verification.checked_at)}
-          </time>
-        </div>
-      )}
-      <h4 className="audit-heading">Audit events</h4>
-      {report.audit.length === 0 ? (
-        <p className="muted-copy">No audit events were returned.</p>
-      ) : (
-        <ol className="audit-list">
-          {report.audit.map((event) => (
-            <li key={event.id}>
-              <div className="audit-list__meta">
-                <span>{event.event_type.replaceAll("_", " ")}</span>
-                <time dateTime={event.occurred_at}>{formatTimestamp(event.occurred_at)}</time>
-              </div>
-              <p>{event.detail}</p>
-            </li>
-          ))}
-        </ol>
-      )}
-    </section>
-  );
 }
 
 function App() {
@@ -639,7 +528,7 @@ function App() {
                     </div>
                     <span className="section-meta">{selectedIncident.evidence.length} items</span>
                   </div>
-                  <EvidenceSection incident={selectedIncident} />
+                 <EvidenceList evidence={selectedIncident.evidence} />
                 </section>
 
                 {selectedIncident.proposal && (
