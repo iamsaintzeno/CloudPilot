@@ -65,7 +65,9 @@ async def _run_investigation(
         diagnosis = fallback_diagnosis("Investigation could not complete. Review the collected evidence.")
 
     try:
-        await run_in_threadpool(db.finish_investigation, path, incident.id, diagnosis)
+        await run_in_threadpool(
+            db.finish_investigation, path, incident.id, diagnosis, apply_recovery_policy=True
+        )
     except sqlite3.Error:
         # The claim is durable and startup reconciliation can move it to review.
         _LOGGER.error("Could not persist the investigation outcome")

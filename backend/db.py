@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 
+from .policy import FRESHNESS, propose_recovery
 from .schemas import (
     AuditEvent,
     Diagnosis,
@@ -47,8 +48,6 @@ class ClaimedAction:
     claimed_at: datetime
 
 _SCHEMA = """
-BEGIN IMMEDIATE;
-
 CREATE TABLE IF NOT EXISTS services (
     id TEXT NOT NULL PRIMARY KEY,
     observed_at TEXT,
@@ -113,9 +112,12 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
 INSERT INTO services (id) VALUES ('demo-api'), ('demo-dependency')
 ON CONFLICT (id) DO NOTHING;
-
-COMMIT;
 """
+
+_POLICY_COLUMNS = {
+    "services": ("failure_episode_started_at",),
+    "incidents": ("snapshot_collected_at", "failure_episode_started_at", "snapshot_probe_error_kind"),
+}
 
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
@@ -136,7 +138,13 @@ def init_db(db_path: Path | str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as connection:
         _enable_wal(connection)
-        connection.executescript(_SCHEMA)
+        with connection:
+            connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+            for table, columns in _POLICY_COLUMNS.items():
+                existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                for column in columns:
+                    if column not in existing:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
 
 def _enable_wal(connection: sqlite3.Connection) -> None:
@@ -220,6 +228,10 @@ def get_latest_runtime_observation(
         ).fetchone()
     if row is None:
         return None
+    return _runtime_observation_from_row(row)
+
+
+def _runtime_observation_from_row(row: sqlite3.Row) -> RuntimeObservation:
     return RuntimeObservation(
         service_id=row["service_id"],
         state=row["state"],
@@ -232,6 +244,7 @@ def record_probe(
     db_path: Path | str, probe: Probe, *, evidence: Sequence[EvidenceItem] = ()
 ) -> Incident | None:
     """Persist a new probe and return the incident only if this call opened one."""
+    collected_at = _operation_time(None)
     snapshot = _EVIDENCE_ADAPTER.validate_python(evidence)
     for item in snapshot:
         UUID(item.id)
@@ -241,19 +254,25 @@ def record_probe(
     with closing(connect(db_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
-            "SELECT observed_at, consecutive_failures FROM services WHERE id = ?",
+            "SELECT observed_at, consecutive_failures, failure_episode_started_at FROM services WHERE id = ?",
             (probe.service_id,),
         ).fetchone()
         latest = previous["observed_at"]
-        if latest is not None and probe.observed_at <= datetime.fromisoformat(latest):
+        previous_at = datetime.fromisoformat(latest) if latest is not None else None
+        if previous_at is not None and probe.observed_at <= previous_at:
             return None
 
         streak = previous["consecutive_failures"] + 1 if failed else 0
+        episode_started_at = None
+        if not probe.healthy and probe.status_code is None and probe.error_kind in {"connection_error", "timeout"}:
+            episode_started_at = observed_at
+            if previous_at is not None and probe.observed_at - previous_at <= FRESHNESS:
+                episode_started_at = previous["failure_episode_started_at"] or observed_at
         connection.execute(
             """
             UPDATE services
             SET observed_at = ?, status_code = ?, latency_ms = ?, healthy = ?, error_kind = ?,
-                consecutive_failures = ?, last_observed_healthy = ?
+                consecutive_failures = ?, last_observed_healthy = ?, failure_episode_started_at = ?
             WHERE id = ?
             """,
             (
@@ -264,17 +283,22 @@ def record_probe(
                 probe.error_kind,
                 streak,
                 not failed,
+                episode_started_at,
                 probe.service_id,
             ),
         )
         # The threshold is crossed once per streak, even if the incident becomes terminal.
         if streak == _INCIDENT_THRESHOLD:
-            return _open_incident(connection, probe, snapshot)
+            return _open_incident(connection, probe, snapshot, collected_at, episode_started_at)
     return None
 
 
 def _open_incident(
-    connection: sqlite3.Connection, probe: Probe, evidence: list[EvidenceItem]
+    connection: sqlite3.Connection,
+    probe: Probe,
+    evidence: list[EvidenceItem],
+    collected_at: datetime,
+    episode_started_at: str | None,
 ) -> Incident | None:
     if not evidence:
         result = probe.error_kind or "unhealthy"
@@ -298,8 +322,11 @@ def _open_incident(
     observed_at = _storage_timestamp(probe.observed_at)
     inserted = connection.execute(
         """
-        INSERT INTO incidents (id, service_id, state, created_at, updated_at, evidence_json)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO incidents (
+            id, service_id, state, created_at, updated_at, evidence_json,
+            snapshot_collected_at, failure_episode_started_at, snapshot_probe_error_kind
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT DO NOTHING
         """,
         (
@@ -309,6 +336,9 @@ def _open_incident(
             observed_at,
             observed_at,
             _EVIDENCE_ADAPTER.dump_json(incident.evidence).decode("utf-8"),
+            _storage_timestamp(collected_at),
+            episode_started_at,
+            probe.error_kind,
         ),
     )
     if inserted.rowcount == 0:
@@ -359,6 +389,8 @@ def _load_incident(connection: sqlite3.Connection, incident_id: str) -> Incident
 
 def _incident_from_row(row: sqlite3.Row) -> Incident:
     fields = dict(row)
+    for column in _POLICY_COLUMNS["incidents"]:
+        fields.pop(column, None)
     for field in ("evidence", "diagnosis", "proposal", "verification"):
         value = fields.pop(f"{field}_json")
         fields[field] = json.loads(value) if value is not None else None
@@ -462,13 +494,19 @@ def finish_investigation(
     *,
     proposal: Proposal | None = None,
     now: datetime | None = None,
+    apply_recovery_policy: bool = False,
 ) -> Incident | None:
     """Store a prepared diagnosis and optional policy-approved proposal."""
+    if apply_recovery_policy and proposal is not None:
+        raise ValueError("Policy evaluation requires a server-generated proposal")
     with _write_transaction(db_path) as connection:
         at = _operation_time(now)
         row = connection.execute(
             """
-            SELECT incidents.service_id, services.last_observed_healthy
+            SELECT incidents.service_id, incidents.snapshot_collected_at,
+                incidents.failure_episode_started_at, incidents.snapshot_probe_error_kind,
+                services.last_observed_healthy,
+                services.failure_episode_started_at AS current_failure_episode
             FROM incidents JOIN services ON services.id = incidents.service_id
             WHERE incidents.id = ? AND incidents.state = 'investigating'
             """,
@@ -476,6 +514,8 @@ def finish_investigation(
         ).fetchone()
         if row is None:
             return None
+        if apply_recovery_policy and not row["last_observed_healthy"]:
+            proposal = _evaluate_investigation_proposal(connection, incident_id, diagnosis, at, row)
         if row["last_observed_healthy"]:
             proposal = None
             detail = "Service returned to health without a CloudPilot action"
@@ -497,6 +537,56 @@ def finish_investigation(
         ):
             return None
         return _load_incident(connection, incident_id)
+
+
+def _evaluate_investigation_proposal(
+    connection: sqlite3.Connection,
+    incident_id: str,
+    diagnosis: Diagnosis,
+    at: datetime,
+    provenance: sqlite3.Row,
+) -> Proposal | None:
+    if (
+        provenance["snapshot_collected_at"] is None
+        or provenance["failure_episode_started_at"] is None
+        or provenance["failure_episode_started_at"] != provenance["current_failure_episode"]
+        or provenance["snapshot_probe_error_kind"] is None
+    ):
+        return None
+    incident = _load_incident(connection, incident_id)
+    if incident is None or incident.service_id != "demo-api" or diagnosis.recommended_action == "none":
+        return None
+    collected_at = datetime.fromisoformat(provenance["snapshot_collected_at"])
+    service_rows = connection.execute(
+        """
+        SELECT id, healthy, status_code, latency_ms, observed_at, error_kind, consecutive_failures
+        FROM services WHERE id IN ('demo-api', 'demo-dependency')
+        """
+    )
+    statuses = {row["id"]: _service_status_from_row(row) for row in service_rows}
+    observations = [
+        RuntimeObservation(
+            service_id=row["service_id"], state=row["state"], observed_at=row["observed_at"], logs=[]
+        )
+        for row in connection.execute(
+            """
+            SELECT service_id, state, observed_at FROM runtime_observations
+            WHERE service_id = 'demo-api' AND observed_at >= ? ORDER BY observed_at DESC
+            """,
+            (_storage_timestamp(collected_at - FRESHNESS),),
+        )
+    ]
+    return propose_recovery(
+        incident,
+        diagnosis,
+        api_status=statuses.get("demo-api"),
+        dependency_status=statuses.get("demo-dependency"),
+        runtime=observations[0] if observations else None,
+        recent_runtime_observations=observations,
+        collected_at=collected_at,
+        snapshot_probe_error_kind=provenance["snapshot_probe_error_kind"],
+        now=at,
+    )
 
 
 def _pending_proposal(
@@ -571,22 +661,32 @@ def dismiss_proposal(
 def claim_recovery_action(
     db_path: Path | str, *, now: datetime | None = None
 ) -> ClaimedAction | None:
-    """Claim one approved, unexpired action and mark its incident recovering."""
+    """Expire overdue approvals and claim one eligible action in a single transaction."""
     with _write_transaction(db_path) as connection:
         at = _operation_time(now)
+        timestamp = _storage_timestamp(at)
         rows = connection.execute(
             """
-            SELECT actions.* FROM actions JOIN incidents ON incidents.id = actions.incident_id
+            SELECT actions.*, incidents.service_id, incidents.snapshot_collected_at,
+                incidents.failure_episode_started_at, incidents.snapshot_probe_error_kind
+            FROM actions JOIN incidents ON incidents.id = actions.incident_id
             WHERE actions.status = 'approved' AND actions.claimed_at IS NULL
-                AND incidents.state = 'approved' AND incidents.service_id = actions.target
+                AND incidents.state = 'approved'
             ORDER BY actions.approved_at, actions.id
             """
         )
         for action in rows:
             expires_at = datetime.fromisoformat(action["expires_at"])
             if expires_at <= at:
+                _expire_approved_action(connection, action, timestamp)
                 continue
-            timestamp = _storage_timestamp(at)
+            if (
+                action["service_id"] != action["target"]
+                or action["snapshot_collected_at"] is None
+                or action["failure_episode_started_at"] is None
+                or action["snapshot_probe_error_kind"] is None
+            ):
+                continue
             changed = connection.execute(
                 """
                 UPDATE actions SET status = 'claimed', claimed_at = ?
@@ -611,6 +711,22 @@ def claim_recovery_action(
                 claimed_at=at,
             )
     return None
+
+
+def _expire_approved_action(connection: sqlite3.Connection, action: sqlite3.Row, at: str) -> None:
+    detail = "Approved recovery action expired before it could be claimed"
+    changed = connection.execute(
+        """
+        UPDATE actions SET status = 'expired', result_json = ?
+        WHERE id = ? AND status = 'approved' AND claimed_at IS NULL
+        """,
+        (json.dumps({"outcome": "expired", "message": detail}), action["id"]),
+    )
+    if changed.rowcount == 1 and not _change_incident(
+        connection, action["incident_id"], "approved", "needs_review", at,
+        detail=detail, event_type="approved_action_expired",
+    ):
+        raise sqlite3.IntegrityError("Expired action has no matching approved incident")
 
 
 def _claimed_incident_id(connection: sqlite3.Connection, action_id: str) -> str | None:

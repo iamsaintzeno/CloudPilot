@@ -103,9 +103,9 @@ Kinds: probe, runtime, log, dependency. All timestamps UTC. Use UUIDs for stored
 
 ## 5. Persistence and state machine (Cap RS)
 Use SQLite with schema initialization idempotently applied by each process. Define:
-- services: id, latest probe fields, streak counters, last observed healthy flag.
+- services: id, latest probe fields, streak counters, last observed healthy flag, and internal transport-failure episode start.
 - runtime_observations: service_id, state, observed_at, sanitized logs JSON.
-- incidents: id, service_id, state, created_at, updated_at, evidence JSON, diagnosis JSON nullable, proposal JSON nullable, verification JSON nullable.
+- incidents: id, service_id, state, created_at, updated_at, evidence JSON, diagnosis JSON nullable, proposal JSON nullable, verification JSON nullable. Internal snapshot metadata records the collection timestamp, failure-episode start and triggering probe error.
 - actions: id (proposal ID), incident_id, type, target, approved_at, expires_at, status, claimed_at, result JSON; unique per incident in MVP.
 - audit_events: id, incident_id, event_type, occurred_at, detail JSON. No secrets.
 Use foreign keys, unique constraints and transactions for deduplication and claims. Make db.py helpers callable by monitor/executor; publish signatures at bootstrap. Never hold a transaction during network/model calls.
@@ -119,13 +119,14 @@ stateDiagram-v2
     awaiting_approval --> needs_review: rejection or expiry
     awaiting_approval --> approved
     approved --> recovering
+    approved --> needs_review: approved action expires before claim
     recovering --> verifying
     recovering --> failed
     verifying --> recovered
     verifying --> failed
 ```
 
-Unknown or needs_review does not permit an action. No implicit success. A healthy incident with no executed action remains needs_review with an explanatory audit event. Repeated investigation is out of scope; new incident after reset/healthy cycle. Use conditional updates inside transactions for every state transition. On process restart, in-flight investigating/recovering/verifying entries become needs_review/failed as appropriate; do not replay an uncertain restart. Worker runs one instance only; if worker dies, require manual reset/review rather than retrying a possibly executed side effect.
+Unknown or needs_review does not permit an action. No implicit success. A healthy incident with no executed action remains needs_review with an explanatory audit event. Repeated investigation is out of scope; new incident after reset/healthy cycle. Use conditional updates inside transactions for every state transition. On process restart, in-flight investigating/recovering/verifying entries become needs_review/failed as appropriate; do not replay an uncertain restart. Worker runs one instance only; if worker dies, require manual reset/review rather than retrying a possibly executed side effect. At the claim deadline or later, atomically mark an unclaimed approved action expired, move its incident to needs_review and append an audit event. An expired action is terminal and cannot be retried or claimed. Existing records without snapshot provenance remain readable. Do not infer missing collection or episode metadata or claim an action that lacks it.
 
 ## 6. Frozen API v1 (Cap RS / Cap S)
 Prefix all endpoints with `/api/v1`; JSON; snake_case; timestamps ISO UTC. Status codes 200 read, 202 queued investigation/approval, 404 unknown ID, 409 invalid state/stale action, 422 malformed body, 503 unavailable dependency. Errors use FastAPI detail string (validation may be array). No secrets in errors.
@@ -176,7 +177,12 @@ Input: immutable evidence items, known service, allowed actions. Output strict J
 Adaption training examples should include crash, dependency, slow, normal and ambiguous cases; synthetic labels must be reviewed. A held-out incident bank independent from training generation is needed. Compare base and adapted model using identical evidence and metrics: supported diagnosis match, unsupported claim count, JSON validity, unsafe suggestions, abstentions, latency. Only claim improvement if measured. Dataset creation is not model training, and model training does not guarantee inference access.
 
 ## 8. Policy and recovery (Cap RS + Cap A)
-Allow only restart_demo_api, target demo-api, on the disposable project. Grant proposal only if validated supported diagnosis cites real recent failure and trusted exited runtime observation and dependency is healthy; otherwise needs_review. Proposal expiry 120 seconds after creation. Server chooses target and action, never accepts freeform command/target from the client. Approve only matching incident/proposal with fresh matching evidence and valid time; store audit. Approval never equals execution.
+Allow only restart_demo_api, target demo-api, on the disposable project. Grant a proposal only for a validated supported diagnosis with both historical evidence and fresh current corroboration. Otherwise set needs_review. Evaluate both checks in the transaction that persists the investigation outcome.
+
+1. **Historical evidence.** Record the UTC collection timestamp when the completed monitor snapshot reaches storage. Keep the snapshot and citation IDs immutable. Cited observations must be no more than six seconds old at collection and cannot be later than collection. Require the cited failed triggering probe and match the cited exited runtime observation to its exact trusted stored record. Read that historical record independently of the current-observation freshness window.
+2. **Current corroboration.** At policy evaluation, require the latest matching failed API probe, healthy dependency probe and trusted exited API runtime observation, each no more than six seconds old and none future-dated. Require the same observed API transport-failure episode. An observed recovery, a probe that no longer shows the transport failure, or a gap of more than six seconds in the API probe sequence breaks episode continuity. A running or unknown API runtime observation after the cited exit, or a gap of more than six seconds between runtime observations from the cited exit through the current runtime reading, blocks the proposal. Missing or contradictory facts require review.
+
+Snapshot collection and episode metadata are internal to SQLite. The API v1 fields are unchanged. The server chooses target and action. Proposals expire 120 seconds after creation. Approve only a matching incident and proposal with fresh matching evidence and valid time, and store the audit event. Approval never equals execution.
 
 Private executor polls DB each second; atomically claims one approved unexpired action. Recheck state, target, expiry, current Docker service identity/state and dependency health. Use fixed argv (no shell), fixed project and compose file path; verify actual Compose labels/project/service before operation. The single permitted operation is `docker compose -p cloudpilot-demo restart demo-api` with explicit repo cwd and timeout. No dynamic user/model args. Never restart any other service. Record failure if command fails or times out; never retry uncertain effects. Runtime inspections likewise use fixed known project/service only. Store sanitized output.
 

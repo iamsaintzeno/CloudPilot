@@ -158,12 +158,77 @@ def test_proposal_rejects_wrong_id_and_expires_at_deadline(db_path):
     assert audit_types(db_path, incident.id)[-1] == "expired"
 
 
-def test_approved_action_cannot_be_claimed_at_expiry(db_path):
+def test_approved_action_expires_atomically_and_cannot_be_retried(db_path):
     incident, proposal = prepare_proposal(db_path)
     assert approve_action(db_path, incident.id, proposal.id, now=NOW).state == "approved"
-    assert claim_recovery_action(db_path, now=proposal.expires_at) is None
-    assert action_row(db_path)["claimed_at"] is None
+
+    def poll():
+        return claim_recovery_action(db_path, now=proposal.expires_at)
+
+    assert run_concurrently(poll, poll, poll) == [None, None, None]
+    action = action_row(db_path)
+    assert (action["status"], action["claimed_at"]) == ("expired", None)
+    assert json.loads(action["result_json"])["outcome"] == "expired"
+    assert get_incident(db_path, incident.id).state == "needs_review"
+    assert audit_types(db_path, incident.id)[-2:] == ["approved", "approved_action_expired"]
+    assert claim_recovery_action(db_path, now=NOW) is None
+    assert approve_action(db_path, incident.id, proposal.id, now=NOW) is None
+
+
+def test_concurrent_claim_and_expiry_have_one_winner(db_path):
+    incident, proposal = prepare_proposal(db_path)
+    approve_action(db_path, incident.id, proposal.id, now=NOW)
+
+    def claim_before_expiry():
+        return claim_recovery_action(db_path, now=proposal.expires_at - timedelta(microseconds=1))
+
+    def expire_at_deadline():
+        return claim_recovery_action(db_path, now=proposal.expires_at)
+
+    claim, expired_poll = run_concurrently(claim_before_expiry, expire_at_deadline)
+    assert expired_poll is None
+    saved = get_incident(db_path, incident.id)
+    if claim is None:
+        assert (saved.state, action_row(db_path)["status"]) == ("needs_review", "expired")
+        assert audit_types(db_path, incident.id)[-2:] == ["approved", "approved_action_expired"]
+    else:
+        assert (saved.state, action_row(db_path)["status"]) == ("recovering", "claimed")
+        assert audit_types(db_path, incident.id)[-2:] == ["approved", "recovering"]
+    assert expire_at_deadline() is None
+    assert get_incident(db_path, incident.id) == saved
+
+
+def test_expiry_rolls_back_when_audit_cannot_be_saved(db_path):
+    incident, proposal = prepare_proposal(db_path)
+    approve_action(db_path, incident.id, proposal.id, now=NOW)
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute(
+            """
+            CREATE TRIGGER fail_expiry_audit BEFORE INSERT ON audit_events
+            WHEN NEW.event_type = 'approved_action_expired'
+            BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END
+            """
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="audit unavailable"):
+        claim_recovery_action(db_path, now=proposal.expires_at)
+    assert (get_incident(db_path, incident.id).state, action_row(db_path)["status"]) == (
+        "approved", "approved",
+    )
     assert audit_types(db_path, incident.id)[-1] == "approved"
+
+
+def test_legacy_approval_is_ineligible_and_still_expires(db_path):
+    incident, proposal = prepare_proposal(db_path)
+    approve_action(db_path, incident.id, proposal.id, now=NOW)
+    with closing(connect(db_path)) as connection, connection:
+        connection.execute(
+            "UPDATE incidents SET snapshot_collected_at = NULL WHERE id = ?", (incident.id,)
+        )
+    assert claim_recovery_action(db_path, now=NOW) is None
+    assert get_incident(db_path, incident.id).state == "approved"
+    assert claim_recovery_action(db_path, now=proposal.expires_at) is None
+    assert get_incident(db_path, incident.id).state == "needs_review"
+    assert action_row(db_path)["status"] == "expired"
 
 
 def test_approval_and_rejection_cannot_both_win(db_path):

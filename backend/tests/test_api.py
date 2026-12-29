@@ -16,7 +16,7 @@ from backend import db
 from backend import main
 from backend.diagnosis import diagnose_with_ollama
 from backend.main import app, get_diagnosis_function
-from backend.schemas import Diagnosis, EvidenceItem, Probe
+from backend.schemas import Diagnosis, EvidenceItem, Probe, RuntimeObservation
 
 
 NOW = datetime(2026, 12, 28, 9, tzinfo=timezone.utc)
@@ -421,6 +421,38 @@ def test_stub_recommendation_is_saved_without_creating_proposal(client, db_path)
     assert saved["proposal"] is None
 
 
+def test_investigation_persists_policy_proposal_with_fresh_trusted_facts(client, db_path, monkeypatch):
+    monkeypatch.setattr(db, "_operation_time", lambda now: NOW if now is None else now)
+    db.record_probe(db_path, Probe(
+        service_id="demo-dependency", observed_at=NOW, healthy=True,
+        status_code=200, latency_ms=5, error_kind=None,
+    ))
+    db.save_runtime_observation(db_path, RuntimeObservation(
+        service_id="demo-api", state="exited", observed_at=NOW, logs=[],
+    ))
+    evidence = (
+        EvidenceItem(
+            id=str(uuid4()), kind="probe", service_id="demo-api",
+            observed_at=NOW, message="Connection refused",
+        ),
+        EvidenceItem(
+            id=str(uuid4()), kind="runtime", service_id="demo-api",
+            observed_at=NOW, message="Container exited",
+        ),
+    )
+    incident = detect_incident(db_path, evidence=evidence)
+    assert client.post(f"/api/v1/incidents/{incident.id}/investigate", json={}).status_code == 202
+    report = wait_for_report(client, incident.id, state="awaiting_approval")
+    assert report["incident"]["proposal"] == {
+        "id": report["incident"]["proposal"]["id"],
+        "action": "restart_demo_api",
+        "target": "demo-api",
+        "expires_at": "2026-12-28T09:02:00Z",
+    }
+    assert report["audit"][-1]["event_type"] == "awaiting_approval"
+    assert db.claim_recovery_action(db_path, now=NOW) is None
+
+
 @pytest.mark.parametrize("failure", ["exception", "timeout", "unknown_evidence"])
 def test_background_failure_persists_safe_fallback(client, db_path, inject_diagnosis, monkeypatch, failure):
     cancelled = Event()
@@ -470,7 +502,7 @@ def test_claim_database_error_returns_503(client, db_path, monkeypatch):
 def test_background_write_failure_is_reconciled_at_restart(db_path, monkeypatch):
     write_attempted = Event()
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         write_attempted.set()
         raise sqlite3.OperationalError("private database details")
 
