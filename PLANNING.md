@@ -91,16 +91,31 @@ Official prototype deadline previously discussed: Dec 29 11:59 PM IST; verify po
 Status starts TODO. Use the status section below to track progress; no task is done until acceptance evidence is supplied. Estimated effort includes local testing except where a review or shared checkpoint is explicitly separate.
 
 ### Cap RS — feat/backend (17–18 h)
-| ID | Task / deliverable | Estimate | Depends on | Done when |
-|---|---|---:|---|---|
-| RS-01 | Bootstrap, config, schemas, db.py shared helpers | 2 h | Repo/docs | Signatures published to A/S; DB initializes safely; ignore/env example |
-| RS-02 | Incident/API reads, investigate state + audit | 2 h | RS-01 | Frozen /api/v1 response schema; persisted state, mocked read tests |
-| RS-03 | Stub + validated model adapter, actual fallback behavior | 2 h | RS-01 | One adapter, explicit source, invalid/timeout output abstains |
-| RS-04 | Deterministic proposal, approve/reject, expiry and atomic gate | 2.5 h | RS-02/03 | No stale/wrong/unsupported approval; duplicate rejected |
-| RS-05 | Private executor and verify (pair A) | 3 h | RS-04, A-03 | Fixed restart on named service only, atomic claim, fresh verification |
-| RS-06 | Adaption readiness + real provider trial | 1 h | RS-03 | Actual decision by G2; measured trial or disclosed unavailable, no waiting |
-| RS-07 | Safety tests, interrupted state, recovery failure | 2 h | RS-04/05 | P01–P03/R01–R03 evidence; errors not hidden |
-| RS-08 | Integration, code review, release decision and submission | 2–3 h | All P0 | Reviewed main, final decision, no fabricated claims |
+| ID | Task / deliverable | Status | Estimate | Depends on | Done when |
+|---|---|---|---:|---|---|
+| RS-01 | Bootstrap, config, schemas, db.py shared helpers | Implementation closure recorded; live integration remains per dependent tasks | 2 h | Repo/docs | Signatures published to A/S; DB initializes safely; ignore/env example |
+| RS-02 | Incident/API reads, investigate state + audit | Implementation closure recorded; live frontend/API integration remains | 2 h | RS-01 | Frozen /api/v1 response schema; persisted state, mocked read tests |
+| RS-03 | Stub + validated model adapter, actual fallback behavior | Implementation closure recorded; a recorded successful Ollama trial exists, but final AI release acceptance remains open | 2 h | RS-01 | One adapter, explicit source, invalid/timeout output abstains |
+| RS-04 | Deterministic proposal, approve/reject, expiry and atomic gate | Implementation closure recorded; live duplicate/stale demonstrations remain per safety integration | 2.5 h | RS-02/03 | No stale/wrong/unsupported approval; duplicate rejected |
+| RS-05 | Private executor and verify (pair A) | Implementation closure recorded; live Docker restart/verification remains open under A-04 | 3 h | RS-04, A-03 | Fixed restart on named service only, atomic claim, fresh verification |
+| RS-06 | Adaption readiness + real provider trial | Open | 1 h | RS-03 | Actual decision by G2; measured trial or disclosed unavailable, no waiting |
+| RS-07 | Safety tests, interrupted state, recovery failure | Deterministic acceptance passed; live R02/R03 negative-path demonstrations not performed | 2 h | RS-04/05 | P01–P03/R01–R03 evidence; errors not hidden |
+| RS-08 | Integration, code review, release decision and submission | Open | 2–3 h | All P0 | Reviewed main, final decision, no fabricated claims |
+
+#### Backend implementation and deterministic safety evidence
+Baseline implementation commit: `26c1117f873d7c998be31ad02fea83ae3bc85e02`.
+
+- **RS-01 through RS-05:** implementation closure recorded. This is closure of the backend implementation and deterministic test evidence, not live Docker, live provider or live frontend integration acceptance.
+- **RS-03 provider evidence:** a successful Ollama recovery trial is recorded in the database-derived evidence package, with source `ollama`, valid diagnosis citations and three reported healthy verification checks. This is implementation/provider evidence, not Adaption measured validation or final AI release acceptance.
+- **RS-06:** remains open. Existing evidence discloses that no trained model or measured Adaption improvement is claimed, and there is a successful Ollama recovery record, but no explicit G2 provider decision or measured Adaption-versus-baseline/held-out provider trial is documented. The exact remaining gap is an explicit provider decision plus measured provider results or a documented unavailable status, including provider/latency/limitation details.
+- **RS-07:** deterministic R02/R03 safety acceptance passed: 23/23 targeted safety tests passed, 330/330 full backend regression tests passed, with zero failures and zero skips.
+- **R02 deterministic acceptance:** passed for restart command failure and post-restart health failure/timeout, failed terminal state, audit retention and no repeat restart. Live command-failure or health-failure demonstrations were not performed.
+- **R03 deterministic acceptance:** passed for startup reconciliation of interrupted `recovering`/`verifying` work, terminal `failed` state, `recovery_interrupted` audit evidence and replay prevention. A live private-worker process interruption was not performed.
+- Existing source evidence includes two previously recorded successful recovery trials, one using the stub diagnosis and one using Ollama. These records do not substitute for a live R02/R03 negative-path demonstration or close A-04.
+- The source `integration-01.db` SHA-256 remained unchanged during deterministic safety execution: `fd38def947f43b534a7e8ff2f06d6785d303e7d31b1fb131c9675cdc17707a0a`.
+- **A-04:** remains open. One live crash/healthy smoke still requires retained three-failed-probe evidence, three post-restart healthy probes, dependency health, trusted runtime observations and unknown-state safety evidence.
+- **A-06:** remains open until demo review and limitation evidence are complete.
+- **RS-08:** remains open until integration, code review, release evidence and submission readiness are complete. The complete MVP is not released.
 
 ### Cap S — feat/frontend (13–14 h)
 | ID | Task | Estimate | Depends on | Done when |
@@ -169,10 +184,10 @@ Dependency/blocker (who, by when):
 Contract or safety changes: none / needs review
 ```
 
-### Current snapshot (fill at kickoff, not measured yet)
+### Current snapshot
 | Captain | Active task | Status | Next handoff | PR |
 |---|---|---|---|---|
-| Cap RS | RS-01 | TODO | DB/helper contract | — |
+| Cap RS | RS-01–RS-05, RS-07 | Implementation/deterministic closure recorded; live integration open | A-04 support, RS-06 evidence review if pending, frontend integration, RS-08 | — |
 | Cap S | S-01 | TODO | Fixture/types to RJ | — |
 | Cap A | A-01 | TODO | Healthy demo | — |
 | Cap RJ | RJ-01 | TODO | Component props | — |
