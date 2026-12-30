@@ -113,7 +113,18 @@ Local Compose plus localhost UI is the primary demo. For online judging, record 
 - [ ] Approval, recovery and verification
 - [ ] Integration tests, documented measured results and demo
 
-Adaption experiment: synthetic incident instruction dataset created previously; generation/training readiness, costs, export and inference endpoint must be checked before integration. No trained model or measured improvements are claimed.
+## Provider decision (2026-12-30)
+
+- Primary provider: **Ollama**.
+- Configured model: `qwen2.5:3b`.
+- Fallback: the existing **deterministic stub**, explicitly labeled and subject to the existing recovery safety gates.
+- Adaption trained-model validation: unavailable.
+
+Verified evidence: Dec 30 Ollama incident `9b789bf4-0346-456d-922b-e3e090bf36c3` recorded diagnosis source `ollama`, a supported diagnosis with two valid evidence citations, and a successful recovery with three reported healthy verification checks. Investigation elapsed approximately 12.143 seconds from investigation request to `awaiting_approval`; this is not model inference latency. Actual Ollama inference latency and the historical model identifier were not independently retained.
+
+Existing stub fallback validation and the successful stub recovery trial remain available. The provider decision was made on the current documentation date and was not backdated to the Dec 28 G2 gate. The README previously reported synthetic incident dataset preparation, but that report is not evidence of independently verified training. No training artifacts, trained model, held-out comparison or measured improvement are available.
+
+At implementation baseline `26c1117f873d7c998be31ad02fea83ae3bc85e02`, the backend passed 330/330 full regression tests, with zero failures and zero skips.
 
 ## License
 To be decided by the team before public release. Do not publish secrets or private datasets.

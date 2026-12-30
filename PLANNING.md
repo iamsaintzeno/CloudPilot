@@ -98,7 +98,7 @@ Status starts TODO. Use the status section below to track progress; no task is d
 | RS-03 | Stub + validated model adapter, actual fallback behavior | Implementation closure recorded; a recorded successful Ollama trial exists, but final AI release acceptance remains open | 2 h | RS-01 | One adapter, explicit source, invalid/timeout output abstains |
 | RS-04 | Deterministic proposal, approve/reject, expiry and atomic gate | Implementation closure recorded; live duplicate/stale demonstrations remain per safety integration | 2.5 h | RS-02/03 | No stale/wrong/unsupported approval; duplicate rejected |
 | RS-05 | Private executor and verify (pair A) | Implementation closure recorded; live Docker restart/verification remains open under A-04 | 3 h | RS-04, A-03 | Fixed restart on named service only, atomic claim, fresh verification |
-| RS-06 | Adaption readiness + real provider trial | Open | 1 h | RS-03 | Actual decision by G2; measured trial or disclosed unavailable, no waiting |
+| RS-06 | Adaption readiness + real provider trial | Provider selection and limitation disclosure complete (2026-12-30); measured Adaption validation unavailable and G2 timing was missed | 1 h | RS-03 | Actual decision by G2; measured trial or disclosed unavailable, no waiting |
 | RS-07 | Safety tests, interrupted state, recovery failure | Deterministic acceptance passed; live R02/R03 negative-path demonstrations not performed | 2 h | RS-04/05 | P01–P03/R01–R03 evidence; errors not hidden |
 | RS-08 | Integration, code review, release decision and submission | Open | 2–3 h | All P0 | Reviewed main, final decision, no fabricated claims |
 
@@ -107,7 +107,8 @@ Baseline implementation commit: `26c1117f873d7c998be31ad02fea83ae3bc85e02`.
 
 - **RS-01 through RS-05:** implementation closure recorded. This is closure of the backend implementation and deterministic test evidence, not live Docker, live provider or live frontend integration acceptance.
 - **RS-03 provider evidence:** a successful Ollama recovery trial is recorded in the database-derived evidence package, with source `ollama`, valid diagnosis citations and three reported healthy verification checks. This is implementation/provider evidence, not Adaption measured validation or final AI release acceptance.
-- **RS-06:** remains open. Existing evidence discloses that no trained model or measured Adaption improvement is claimed, and there is a successful Ollama recovery record, but no explicit G2 provider decision or measured Adaption-versus-baseline/held-out provider trial is documented. The exact remaining gap is an explicit provider decision plus measured provider results or a documented unavailable status, including provider/latency/limitation details.
+- **RS-06 provider decision (2026-12-30):** complete for provider selection and limitation disclosure. Primary provider: Ollama; configured model: `qwen2.5:3b`; fallback: the existing explicitly labeled deterministic stub, subject to the existing safety gates. Dec 30 evidence includes Ollama incident `9b789bf4-0346-456d-922b-e3e090bf36c3`, source `ollama`, one supported diagnosis with two valid evidence citations, and successful recovery with three reported healthy verification checks. Investigation reached `awaiting_approval` approximately 12.143 seconds after investigation request; this is not model inference latency. Actual model inference latency and the historical model identifier were not independently retained.
+- **RS-06 limitations:** the provider decision is documented now, not backdated to G2. The Dec 28 14:00 G2 timing requirement was missed or was not documented at that time. Adaption trained-model validation remains unavailable: the README reports dataset preparation, but independent training artifacts, a trained model, a held-out baseline/adapted comparison or measured improvement are not available. Existing fallback validation and the successful stub recovery trial are retained.
 - **RS-07:** deterministic R02/R03 safety acceptance passed: 23/23 targeted safety tests passed, 330/330 full backend regression tests passed, with zero failures and zero skips.
 - **R02 deterministic acceptance:** passed for restart command failure and post-restart health failure/timeout, failed terminal state, audit retention and no repeat restart. Live command-failure or health-failure demonstrations were not performed.
 - **R03 deterministic acceptance:** passed for startup reconciliation of interrupted `recovering`/`verifying` work, terminal `failed` state, `recovery_interrupted` audit evidence and replay prevention. A live private-worker process interruption was not performed.
@@ -187,7 +188,7 @@ Contract or safety changes: none / needs review
 ### Current snapshot
 | Captain | Active task | Status | Next handoff | PR |
 |---|---|---|---|---|
-| Cap RS | RS-01–RS-05, RS-07 | Implementation/deterministic closure recorded; live integration open | A-04 support, RS-06 evidence review if pending, frontend integration, RS-08 | — |
+| Cap RS | RS-01–RS-05, RS-07 | Implementation/deterministic closure recorded; live integration open | A-04 support, frontend integration, RS-08 | — |
 | Cap S | S-01 | TODO | Fixture/types to RJ | — |
 | Cap A | A-01 | TODO | Healthy demo | — |
 | Cap RJ | RJ-01 | TODO | Component props | — |
