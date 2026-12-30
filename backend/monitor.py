@@ -7,6 +7,7 @@ import httpx
 
 from backend.config import load_settings
 from backend.db import (
+    get_episode_runtime_observations,
     get_latest_runtime_observation,
     get_latest_service_status,
     init_db,
@@ -23,7 +24,7 @@ SLOW_THRESHOLD_MS = 750
 POLL_INTERVAL_SECONDS = 2
 EVIDENCE_MAX_ITEMS = 20
 EVIDENCE_MAX_MESSAGE_CHARS = 500
-EVIDENCE_MAX_JSON_BYTES = 12 * 1024
+EVIDENCE_MAX_JSON_BYTES = 12_000  # Match the persisted EvidenceSnapshot limit.
 EVIDENCE_FRESHNESS_SECONDS = 6
 CLIENT = httpx.Client(trust_env=False)
 
@@ -168,32 +169,37 @@ def build_api_evidence(db_path: str, api_result: dict[str, object]) -> list[Evid
         ),
     )
 
-    if runtime_is_fresh and runtime is not None:
-        for line in runtime.logs:
-            message = str(line)[:EVIDENCE_MAX_MESSAGE_CHARS]
-            log_item = EvidenceItem(
-                id=str(uuid4()),
-                kind="log",
-                service_id="demo-api",
-                message=message,
-                observed_at=runtime.observed_at,
-            )
-            if _append_evidence(evidence, log_item):
-                continue
+    if not runtime_is_fresh or runtime is None or runtime.state == "unknown":
+        return evidence
 
-            while message and len(evidence) < EVIDENCE_MAX_ITEMS:
-                message = message[:-1]
+    log_observations = [runtime]
+    if error_kind in {"timeout", "connection_error"}:
+        try:
+            log_observations = get_episode_runtime_observations(
+                db_path, Probe(**api_result), runtime, now=datetime.now(timezone.utc),
+            )
+        except Exception:
+            # Keep the runtime evidence even if log provenance cannot be established.
+            return evidence
+
+    seen_logs = set()
+    for observation in log_observations:
+        for line in observation.logs:
+            if len(evidence) >= EVIDENCE_MAX_ITEMS:
+                return evidence
+            message = line[:EVIDENCE_MAX_MESSAGE_CHARS]
+            while message and message not in seen_logs:
                 log_item = EvidenceItem(
                     id=str(uuid4()),
                     kind="log",
                     service_id="demo-api",
                     message=message,
-                    observed_at=runtime.observed_at,
+                    observed_at=observation.observed_at,
                 )
                 if _append_evidence(evidence, log_item):
+                    seen_logs.add(message)
                     break
-            if len(evidence) >= EVIDENCE_MAX_ITEMS:
-                break
+                message = message[:-1]
 
     return evidence
 

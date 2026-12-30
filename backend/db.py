@@ -243,11 +243,60 @@ def _runtime_observation_from_row(row: sqlite3.Row) -> RuntimeObservation:
     )
 
 
+def get_episode_runtime_observations(
+    db_path: Path | str, probe: Probe, latest: RuntimeObservation, *, now: datetime,
+) -> list[RuntimeObservation]:
+    """Return the fresh, uninterrupted runtime observations eligible to supply logs."""
+    if latest.service_id != probe.service_id or latest.state == "unknown" or latest.observed_at > now:
+        return []
+    with closing(connect(db_path)) as connection:
+        connection.execute("BEGIN")
+        previous = connection.execute(
+            "SELECT observed_at, failure_episode_started_at FROM services WHERE id = ?",
+            (probe.service_id,),
+        ).fetchone()
+        previous_at = datetime.fromisoformat(previous["observed_at"]) if previous["observed_at"] else None
+        if previous_at is not None and probe.observed_at <= previous_at:
+            return []
+        episode_start = _failure_episode_start(probe, previous_at, previous["failure_episode_started_at"])
+        if episode_start is None:
+            return []
+        since = max(episode_start, _storage_timestamp(now - FRESHNESS))
+        rows = connection.execute(
+            """
+            SELECT service_id, state, observed_at, logs_json
+            FROM runtime_observations
+            WHERE service_id = ? AND observed_at BETWEEN ? AND ?
+            ORDER BY observed_at DESC
+            """,
+            (probe.service_id, since, _storage_timestamp(latest.observed_at)),
+        )
+        observations = []
+        for row in rows:
+            if row["state"] != latest.state:
+                # A state change or unknown reading breaks runtime continuity.
+                break
+            observations.append(_runtime_observation_from_row(row))
+        return observations
+
+
+def _failure_episode_start(
+    probe: Probe, previous_at: datetime | None, previous_start: str | None,
+) -> str | None:
+    if probe.healthy or probe.status_code is not None or probe.error_kind not in {"connection_error", "timeout"}:
+        return None
+    if (
+        previous_start is not None and previous_at is not None
+        and probe.observed_at - previous_at <= FRESHNESS
+    ):
+        return previous_start
+    return _storage_timestamp(probe.observed_at)
+
+
 def record_probe(
     db_path: Path | str, probe: Probe, *, evidence: Sequence[EvidenceItem] = ()
 ) -> Incident | None:
     """Persist a new probe and return the incident only if this call opened one."""
-    collected_at = _operation_time(None)
     snapshot = _EVIDENCE_ADAPTER.validate_python(evidence)
     for item in snapshot:
         UUID(item.id)
@@ -266,11 +315,7 @@ def record_probe(
             return None
 
         streak = previous["consecutive_failures"] + 1 if failed else 0
-        episode_started_at = None
-        if not probe.healthy and probe.status_code is None and probe.error_kind in {"connection_error", "timeout"}:
-            episode_started_at = observed_at
-            if previous_at is not None and probe.observed_at - previous_at <= FRESHNESS:
-                episode_started_at = previous["failure_episode_started_at"] or observed_at
+        episode_started_at = _failure_episode_start(probe, previous_at, previous["failure_episode_started_at"])
         connection.execute(
             """
             UPDATE services
@@ -292,6 +337,7 @@ def record_probe(
         )
         # The threshold is crossed once per streak, even if the incident becomes terminal.
         if streak == _INCIDENT_THRESHOLD:
+            collected_at = _operation_time(None)
             return _open_incident(connection, probe, snapshot, collected_at, episode_started_at)
     return None
 
@@ -303,6 +349,10 @@ def _open_incident(
     collected_at: datetime,
     episode_started_at: str | None,
 ) -> Incident | None:
+    evidence = [
+        item for item in evidence
+        if item.kind != "log" or timedelta(0) <= collected_at - item.observed_at <= FRESHNESS
+    ]
     if not evidence:
         result = probe.error_kind or "unhealthy"
         evidence = [

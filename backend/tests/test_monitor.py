@@ -1,11 +1,15 @@
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 import backend.db as db
 import backend.monitor as monitor
-from backend.schemas import Probe
+from backend.diagnosis import diagnose
+from backend.schemas import Probe, RuntimeObservation
 
 
 def timestamp_ago(seconds=0):
@@ -180,16 +184,242 @@ def test_evidence_list_respects_count_message_and_json_byte_limits(monkeypatch):
             return_value=SimpleNamespace(
                 state="running",
                 observed_at=timestamp_ago(),
-                logs=["λ" * 500 for _ in range(40)],
+                logs=[str(index).zfill(2) + "λ" * 498 for index in range(40)],
             )
         ),
     )
 
     evidence = monitor.build_api_evidence("test.db", api_result)
 
-    assert len(evidence) <= 20
+    assert len(evidence) < 20
     assert all(len(item.message) <= 500 for item in evidence)
-    assert monitor._evidence_json_size(evidence) <= 12 * 1024
+    assert 11_000 < monitor._evidence_json_size(evidence) <= 12_000
+
+
+@pytest.fixture
+def log_evidence_case(tmp_path, monkeypatch):
+    path = tmp_path / "logs.db"
+    db.init_db(path)
+    now = datetime(2026, 12, 30, 3, 17, 30, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(monitor, "datetime", FixedDatetime)
+    monkeypatch.setattr(db, "_operation_time", lambda at: now if at is None else at)
+
+    def api_probe(age, *, healthy=False):
+        return Probe(
+            service_id="demo-api", observed_at=now - timedelta(seconds=age),
+            healthy=healthy, status_code=200 if healthy else None, latency_ms=20.0,
+            error_kind=None if healthy else "timeout",
+        )
+
+    def observe(age, *logs, state="exited"):
+        observation = RuntimeObservation(
+            service_id="demo-api", state=state, observed_at=now - timedelta(seconds=age),
+            logs=list(logs),
+        )
+        db.save_runtime_observation(path, observation)
+        return observation.observed_at
+
+    db.record_probe(path, Probe(**probe_result("demo-dependency", now)))
+    return path, api_probe, observe
+
+
+@pytest.mark.parametrize("log_age", [1, 4], ids=["latest-has-logs", "latest-has-empty-logs"])
+def test_attaches_sanitized_logs_without_changing_runtime_citation(log_evidence_case, log_age):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(5))
+    db.record_probe(path, api_probe(2))
+    log_at = observe(log_age, "Shutting down", "Finished server process")
+    latest_at = log_at if log_age == 1 else observe(1)
+    probe = api_probe(0)
+
+    evidence = monitor.build_api_evidence(str(path), probe.model_dump())
+    incident = db.record_probe(path, probe, evidence=evidence)
+
+    assert incident is not None
+    probe_item, _, runtime, *logs = incident.evidence
+    assert (runtime.kind, runtime.message, runtime.observed_at) == (
+        "runtime", "container exited", latest_at,
+    )
+    assert [(item.kind, item.message, item.observed_at) for item in logs] == [
+        ("log", "Shutting down", log_at),
+        ("log", "Finished server process", log_at),
+    ]
+    assert len({item.id for item in incident.evidence}) == len(incident.evidence)
+    assert diagnose(incident.evidence).evidence_ids == [probe_item.id, runtime.id]
+
+
+def test_filters_stale_logs_and_keeps_six_second_boundary(log_evidence_case):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(7))
+    db.record_probe(path, api_probe(2))
+    observe(6.000001, "Shutting down")
+    boundary = observe(6, "Finished server process")
+    observe(1)
+
+    evidence = monitor.build_api_evidence(str(path), api_probe(0).model_dump())
+
+    assert [(item.message, item.observed_at) for item in evidence if item.kind == "log"] == [
+        ("Finished server process", boundary),
+    ]
+
+
+def test_drops_logs_that_age_out_before_snapshot_is_stored(log_evidence_case, monkeypatch):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(7))
+    db.record_probe(path, api_probe(2))
+    observe(6, "Shutting down")
+    observe(1)
+    probe = api_probe(0)
+    evidence = monitor.build_api_evidence(str(path), probe.model_dump())
+    assert any(item.kind == "log" for item in evidence)
+
+    collected = probe.observed_at + timedelta(microseconds=1)
+    monkeypatch.setattr(db, "_operation_time", lambda at: collected if at is None else at)
+    incident = db.record_probe(path, probe, evidence=evidence)
+
+    assert {item.kind for item in incident.evidence} == {"probe", "dependency", "runtime"}
+
+
+def test_snapshot_freshness_is_measured_after_the_write_lock(log_evidence_case, monkeypatch):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(7))
+    db.record_probe(path, api_probe(2))
+    observe(6, "Shutting down")
+    fresh_at = observe(5, "Finished server process")
+    observe(1)
+    probe = api_probe(0)
+    evidence = monitor.build_api_evidence(str(path), probe.model_dump())
+    assert [item.message for item in evidence if item.kind == "log"] == [
+        "Finished server process", "Shutting down",
+    ]
+    now = probe.observed_at
+    persisted_at = now + timedelta(seconds=1)
+
+    with closing(db.connect(path)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+
+        class ContendedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                nonlocal now
+                if sql == "BEGIN IMMEDIATE":
+                    # Model the wait deterministically using a real SQLite lock conflict.
+                    with pytest.raises(sqlite3.OperationalError) as blocked:
+                        super().execute(sql, parameters)
+                    assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    now = persisted_at
+                    lock.rollback()
+                return super().execute(sql, parameters)
+
+        def connect_with_contended_lock(db_path):
+            connection = sqlite3.connect(db_path, timeout=0, factory=ContendedConnection)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            return connection
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "connect", connect_with_contended_lock)
+            patch.setattr(db, "_operation_time", lambda at: now if at is None else at)
+            incident = db.record_probe(path, probe, evidence=evidence)
+
+    assert incident is not None
+    assert [(item.message, item.observed_at) for item in incident.evidence if item.kind == "log"] == [
+        ("Finished server process", fresh_at),
+    ]
+    with closing(db.connect(path)) as connection:
+        row = connection.execute(
+            "SELECT snapshot_collected_at FROM incidents WHERE id = ?", (incident.id,),
+        ).fetchone()
+    assert datetime.fromisoformat(row["snapshot_collected_at"]) == persisted_at
+
+
+@pytest.mark.parametrize("episode_break", ["healthy-probe", "probe-gap", "runtime-running", "runtime-unknown"])
+def test_excludes_logs_before_episode_break(log_evidence_case, episode_break):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(9))
+    observe(5, "Shutting down")
+    if episode_break == "healthy-probe":
+        db.record_probe(path, api_probe(4, healthy=True))
+    elif episode_break.startswith("runtime"):
+        db.record_probe(path, api_probe(6))
+        observe(4, state=episode_break.removeprefix("runtime-"))
+    db.record_probe(path, api_probe(2))
+    eligible_at = observe(1.5, "Finished server process")
+    observe(1)
+
+    evidence = monitor.build_api_evidence(str(path), api_probe(0).model_dump())
+
+    assert [(item.message, item.observed_at) for item in evidence if item.kind == "log"] == [
+        ("Finished server process", eligible_at),
+    ]
+
+
+def test_historical_lookup_excludes_other_services(log_evidence_case):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(5))
+    log_at = observe(4, "Shutting down")
+    latest_at = observe(1)
+    # Simulate a foreign runtime row in this temporary database despite the current schema constraint.
+    with closing(db.connect(path)) as connection, connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO runtime_observations VALUES ('demo-dependency', 'exited', ?, ?)",
+            (db._storage_timestamp(latest_at), '["Finished server process"]'),
+        )
+
+    evidence = monitor.build_api_evidence(str(path), api_probe(0).model_dump())
+
+    assert [(item.service_id, item.message, item.observed_at) for item in evidence if item.kind == "log"] == [
+        ("demo-api", "Shutting down", log_at),
+    ]
+
+
+def test_deduplicates_logs_using_newest_observation_timestamp(log_evidence_case):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(5))
+    earlier = observe(4, "Shutting down", "Finished server process")
+    latest = observe(1, "Shutting down", "Shutting down")
+
+    evidence = monitor.build_api_evidence(str(path), api_probe(0).model_dump())
+
+    assert [(item.message, item.observed_at) for item in evidence if item.kind == "log"] == [
+        ("Shutting down", latest),
+        ("Finished server process", earlier),
+    ]
+
+
+@pytest.mark.parametrize(("age", "state"), [(1, "unknown"), (-1, "exited")], ids=["unknown", "future"])
+def test_unusable_latest_runtime_cannot_borrow_an_earlier_exit(log_evidence_case, age, state):
+    path, api_probe, observe = log_evidence_case
+    db.record_probe(path, api_probe(5))
+    db.record_probe(path, api_probe(2))
+    observe(4, "Shutting down")
+    observe(age, state=state)
+    probe = api_probe(0)
+
+    evidence = monitor.build_api_evidence(str(path), probe.model_dump())
+    incident = db.record_probe(path, probe, evidence=evidence)
+    diagnosis = diagnose(incident.evidence)
+    claimed_exit = [
+        item.model_copy(update={"message": "container exited"}) if item.kind == "runtime" else item
+        for item in incident.evidence
+    ]
+    supported = diagnose(claimed_exit)
+    assert supported.recommended_action == "restart_demo_api"
+    db.claim_investigation(path, incident.id)
+    result = db.finish_investigation(path, incident.id, supported, apply_recovery_policy=True)
+
+    assert [(item.kind, item.message) for item in evidence if item.kind in {"runtime", "log"}] == [
+        ("runtime", "runtime unknown"),
+    ]
+    assert diagnosis.recommended_action == "none"
+    assert (result.state, result.proposal) == ("needs_review", None)
+    assert db.claim_recovery_action(path) is None
 
 
 def test_check_and_record_survives_database_write_failure(monkeypatch, capsys):
