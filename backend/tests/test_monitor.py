@@ -470,6 +470,22 @@ def test_check_and_record_failure_threshold_continued_failure_and_healthy_reset(
 ):
     db_path = tmp_path / "monitor.db"
     db.init_db(db_path)
+
+    clock = (
+        datetime(2026, 12, 30, tzinfo=timezone.utc) + timedelta(microseconds=tick)
+        for tick in range(100)
+    )
+
+    def controlled_now(tz=None):
+        current = next(clock)
+        return current if tz is None else current.astimezone(tz)
+
+    monkeypatch.setattr(
+        monitor,
+        "datetime",
+        SimpleNamespace(now=controlled_now, fromisoformat=datetime.fromisoformat),
+    )
+
     # Each cycle probes demo-dependency first, followed by demo-api.
     responses = [http_response(503), http_response(503)] * 5
     responses.extend([http_response(200), http_response(200)])
