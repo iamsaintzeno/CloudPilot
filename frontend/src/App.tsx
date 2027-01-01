@@ -28,6 +28,7 @@ import type {
 import "./App.css";
 
 const REFRESH_INTERVAL_MS = 3_000;
+const PUBLIC_PREVIEW = import.meta.env.VITE_PUBLIC_PREVIEW === "true";
 
 type PendingMutation = "investigate" | "approve" | "reject" | null;
 
@@ -64,7 +65,7 @@ function App() {
   const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
   const [pendingMutation, setPendingMutation] = useState<PendingMutation>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [fixtureMode, setFixtureMode] = useState(false);
+  const [fixtureMode, setFixtureMode] = useState(PUBLIC_PREVIEW);
   const [showUnobservedFixture, setShowUnobservedFixture] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [reportOpen, setReportOpen] = useState(false);
@@ -79,7 +80,7 @@ function App() {
   const mounted = useRef(false);
 
   const refreshDashboard = useCallback(async () => {
-    if (fixtureMode) return;
+    if (PUBLIC_PREVIEW || fixtureMode) return;
     if (refreshInFlight.current) {
       refreshRequested.current = true;
       await refreshTask.current;
@@ -122,12 +123,12 @@ function App() {
         do {
           refreshRequested.current = false;
           await refreshOnce();
-        } while (refreshRequested.current && mounted.current && !fixtureMode);
+        } while (refreshRequested.current && mounted.current && !PUBLIC_PREVIEW && !fixtureMode);
       } finally {
         refreshInFlight.current = false;
         refreshTask.current = null;
         if (mounted.current) setIsRefreshing(false);
-        if (!mounted.current || fixtureMode) refreshRequested.current = false;
+        if (!mounted.current || PUBLIC_PREVIEW || fixtureMode) refreshRequested.current = false;
       }
     })();
 
@@ -141,7 +142,7 @@ function App() {
 
     const refreshAndSchedule = async () => {
       await refreshDashboard();
-      if (active && mounted.current && !fixtureMode) {
+      if (active && mounted.current && !PUBLIC_PREVIEW && !fixtureMode) {
         timeoutId = window.setTimeout(() => void refreshAndSchedule(), REFRESH_INTERVAL_MS);
       }
     };
@@ -276,7 +277,7 @@ function App() {
     mutation: Exclude<PendingMutation, null>,
     operation: () => Promise<Incident>,
   ) => {
-    if (pendingMutation !== null || fixtureMode) return;
+    if (pendingMutation !== null || PUBLIC_PREVIEW || fixtureMode) return;
     setPendingMutation(mutation);
     setActionError(null);
 
@@ -340,8 +341,8 @@ function App() {
           <a href="#incidents">Incidents</a>
         </nav>
         <div className="topbar__right">
-          <span className="environment-tag"><span aria-hidden="true" />Local demo</span>
-          {import.meta.env.DEV && (
+          <span className="environment-tag"><span aria-hidden="true" />{PUBLIC_PREVIEW ? "Public preview" : "Local demo"}</span>
+          {!PUBLIC_PREVIEW && import.meta.env.DEV && (
             <label className="fixture-toggle">
               <input
                 type="checkbox"
@@ -363,7 +364,7 @@ function App() {
           <div className="fixture-banner" role="status">
             <span className="fixture-banner__icon" aria-hidden="true">i</span>
             <div>
-              <strong>{FIXTURE_MODE_LABEL}</strong>
+              <strong>{PUBLIC_PREVIEW ? "Interactive Preview — Simulated Data" : FIXTURE_MODE_LABEL}</strong>
               <p>These examples are not live service observations or recovery results.</p>
             </div>
             <button
