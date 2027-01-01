@@ -2,6 +2,8 @@
 **OpenVerse '26 | QuantumCoders | 28–29 December 2026 (IST)**  
 Prepared 27 December. Main goal: **finish the full scoped MVP by the evening of Dec 29**, leaving time for prototype/PPT submission. The previous broader plan extends to Jan 1; Dec 30–Jan 1 remain for final verification, fixes and submission. No assumption that existing code is complete.
 
+**Status note:** The dates, estimates, gates, and original task TODOs below are historical sprint planning. The release evidence and current disposition are recorded in the release sections and linked owner documents; historical targets are not evidence that a check passed.
+
 ## 1. Team agreement before coding (Dec 27 evening, if available)
 - [ ] Cap RS adds PRD.md and PLANNING.md to the repository alongside README.md, CONTEXT.md, GITHUB_GUIDE.md.
 - [ ] Confirm official event deadlines and whether local/recorded demo and Adaption participation satisfy requirements.
@@ -94,29 +96,26 @@ Status starts TODO. Use the status section below to track progress; no task is d
 | ID | Task / deliverable | Status | Estimate | Depends on | Done when |
 |---|---|---|---:|---|---|
 | RS-01 | Bootstrap, config, schemas, db.py shared helpers | Implementation closure recorded; live integration remains per dependent tasks | 2 h | Repo/docs | Signatures published to A/S; DB initializes safely; ignore/env example |
-| RS-02 | Incident/API reads, investigate state + audit | Implementation closure recorded; live frontend/API integration remains | 2 h | RS-01 | Frozen /api/v1 response schema; persisted state, mocked read tests |
+| RS-02 | Incident/API reads, investigate state + audit | Live dashboard and report verified in the integrated demo | 2 h | RS-01 | Frozen /api/v1 response schema; persisted state, mocked read tests |
 | RS-03 | Stub + validated model adapter, actual fallback behavior | Implementation closure recorded; a recorded successful Ollama trial exists, but final AI release acceptance remains open | 2 h | RS-01 | One adapter, explicit source, invalid/timeout output abstains |
 | RS-04 | Deterministic proposal, approve/reject, expiry and atomic gate | Implementation closure recorded; live duplicate/stale demonstrations remain per safety integration | 2.5 h | RS-02/03 | No stale/wrong/unsupported approval; duplicate rejected |
-| RS-05 | Private executor and verify (pair A) | Implementation closure recorded; live Docker restart/verification remains open under A-04 | 3 h | RS-04, A-03 | Fixed restart on named service only, atomic claim, fresh verification |
+| RS-05 | Private executor and verify (pair A) | Live approved Docker restart and verification passed under A-04 | 3 h | RS-04, A-03 | Fixed restart on named service only, atomic claim, fresh verification |
 | RS-06 | Adaption readiness + real provider trial | Provider selection and limitation disclosure complete (2026-12-30); measured Adaption validation unavailable and G2 timing was missed | 1 h | RS-03 | Actual decision by G2; measured trial or disclosed unavailable, no waiting |
 | RS-07 | Safety tests, interrupted state, recovery failure | Deterministic acceptance passed; live R02/R03 negative-path demonstrations not performed | 2 h | RS-04/05 | P01–P03/R01–R03 evidence; errors not hidden |
-| RS-08 | Integration, code review, release decision and submission | Open | 2–3 h | All P0 | Reviewed main, final decision, no fabricated claims |
+| RS-08 | Integration, code review, release decision and submission | Open: implementation integrated and candidate verified. QA01, release decision, and submission sign-off pending. | 2–3 h | All P0 | Reviewed main, final decision, no fabricated claims |
 
-#### Backend implementation and deterministic safety evidence
-Baseline implementation commit: `26c1117f873d7c998be31ad02fea83ae3bc85e02`.
+#### Implementation, release-candidate and demo evidence
 
-- **RS-01 through RS-05:** implementation closure recorded. This is closure of the backend implementation and deterministic test evidence, not live Docker, live provider or live frontend integration acceptance.
+- **Implementation integration:** PR #12 merged the approved candidate `a0c971a28159ff01b41146b2925e06d7318b0f03` into `main` at `1c51bc2`. The merge has the same tree as the tested candidate.
+- **Automated release-candidate checks:** 343 backend tests passed using isolated SQLite fixtures, with one Starlette TestClient deprecation warning. The committed frontend lockfile installed successfully, all nine direct dependencies matched, lint finished with five warnings and zero errors, and the production build passed. The earlier `26c1117` backend baseline recorded 330 full-suite passes and 23 targeted safety passes.
+- **A-04 closed for the scoped demo:** The isolated `demo-api` stop caused three consecutive timeouts and opened incident `6a8b52ba-9b01-4c9a-9b36-35bc9c961b3a`. The worker observed `exited`, and the monitor separately confirmed the dependency was healthy. Human approval led to exactly one Docker restart attempt. The first verification round saw an API connection error, followed by three consecutive rounds with both services healthy. The incident reached `recovered` 5.597 seconds after approval and remained available after dashboard refresh. The demo used the deterministic **stub** for diagnosis.
+- **Evidence integrity:** All 12 exported backend evidence payloads matched the SHA-256 manifest. The original `integration-01.db` retained its SHA-256. The incident snapshot contains probe, dependency, and runtime evidence. Timestamped monitor and worker excerpts are retained separately.
 - **RS-03 provider evidence:** a successful Ollama recovery trial is recorded in the database-derived evidence package, with source `ollama`, valid diagnosis citations and three reported healthy verification checks. This is implementation/provider evidence, not Adaption measured validation or final AI release acceptance.
 - **RS-06 provider decision (2026-12-30):** complete for provider selection and limitation disclosure. Primary provider: Ollama; configured model: `qwen2.5:3b`; fallback: the existing explicitly labeled deterministic stub, subject to the existing safety gates. Dec 30 evidence includes Ollama incident `9b789bf4-0346-456d-922b-e3e090bf36c3`, source `ollama`, one supported diagnosis with two valid evidence citations, and successful recovery with three reported healthy verification checks. Investigation reached `awaiting_approval` approximately 12.143 seconds after investigation request; this is not model inference latency. Actual model inference latency and the historical model identifier were not independently retained.
-- **RS-06 limitations:** the provider decision is documented now, not backdated to G2. The Dec 28 14:00 G2 timing requirement was missed or was not documented at that time. Adaption trained-model validation remains unavailable: the README reports dataset preparation, but independent training artifacts, a trained model, a held-out baseline/adapted comparison or measured improvement are not available. Existing fallback validation and the successful stub recovery trial are retained.
-- **RS-07:** deterministic R02/R03 safety acceptance passed: 23/23 targeted safety tests passed, 330/330 full backend regression tests passed, with zero failures and zero skips.
-- **R02 deterministic acceptance:** passed for restart command failure and post-restart health failure/timeout, failed terminal state, audit retention and no repeat restart. Live command-failure or health-failure demonstrations were not performed.
-- **R03 deterministic acceptance:** passed for startup reconciliation of interrupted `recovering`/`verifying` work, terminal `failed` state, `recovery_interrupted` audit evidence and replay prevention. A live private-worker process interruption was not performed.
-- Existing source evidence includes two previously recorded successful recovery trials, one using the stub diagnosis and one using Ollama. These records do not substitute for a live R02/R03 negative-path demonstration or close A-04.
-- The source `integration-01.db` SHA-256 remained unchanged during deterministic safety execution: `fd38def947f43b534a7e8ff2f06d6785d303e7d31b1fb131c9675cdc17707a0a`.
-- **A-04:** remains open. One live crash/healthy smoke still requires retained three-failed-probe evidence, three post-restart healthy probes, dependency health, trusted runtime observations and unknown-state safety evidence.
-- **A-06:** remains open until demo review and limitation evidence are complete.
-- **RS-08:** remains open until integration, code review, release evidence and submission readiness are complete. The complete MVP is not released.
+- **RS-06 limitations:** The provider decision was recorded on Dec 30, after the Dec 28 G2 gate. Earlier project notes mentioned synthetic dataset preparation. Adaption trained-model validation remains unavailable. No independent training artifacts, trained model, held-out baseline/adapted comparison, or measured improvement were retained.
+- **RS-07 safety and live coverage limits:** Automated tests cover unknown runtime denial, wrong or stale approvals, duplicates, R02 terminal failure without retry, and R03 interrupted recovery without replay. Live unknown-runtime denial, R02 command or health failure, and R03 worker interruption were not performed. The recovered dashboard refresh did not exercise DB01's live control API restart. A live rejected, expired, or unsupported demo case has not been verified in the retained integrated run.
+- **A-06:** The integrated monitoring evidence review is documented in [Cap A's evidence record](docs/cap-a-a04-closure-a06-monitoring-evidence.md), and its canonical backend archive is `docs/evidence/integrated-demo/verified-backend-evidence.zip`. Evidence review is recorded; owner demo review and limitation sign-off remain open.
+- **QA01 and RS-08:** The candidate passed its automated checks and the demo host run. Independent clean-machine setup, the overall release decision, and submission sign-off remain pending.
 
 ### Cap S — feat/frontend (13–14 h)
 | ID | Task | Estimate | Depends on | Done when |
@@ -188,10 +187,10 @@ Contract or safety changes: none / needs review
 ### Current snapshot
 | Captain | Active task | Status | Next handoff | PR |
 |---|---|---|---|---|
-| Cap RS | RS-01–RS-05, RS-07 | Implementation/deterministic closure recorded; live integration open | A-04 support, frontend integration, RS-08 | — |
-| Cap S | S-01 | TODO | Fixture/types to RJ | — |
-| Cap A | A-01 | TODO | Healthy demo | — |
-| Cap RJ | RJ-01 | TODO | Component props | — |
+| Cap RS | RS-08 | Implementation merged, candidate verified, A-04 closed for the scoped demo | QA01 and release/submission sign-off | #12 (implementation) |
+| Cap S | Frontend acceptance | Local lint/build results recorded. Public-preview source is on `main` via PR #13. Deployment and smoke at `55e4d35` are team-reported, and deployed bundle parity was not independently verified | Review frontend acceptance note; QA01 remains separate | — |
+| Cap A | A-04 / A-06 | A-04 closure recorded; A-06 evidence review documented; owner sign-off pending | Review evidence qualifications and sign-off | — |
+| Cap RJ | QA01 / documentation review | Independent fresh-clone QA01 and release/submission sign-off remain pending | Review docs and coordinate independent QA01 | — |
 
 ## 8. AI assistants: working instructions
 Every coding session starts by reading all five files and checking branch/status. Use the captain-specific prompts in CONTEXT, adding: "My active task is [ID] from PLANNING.md; my acceptance criteria are [IDs] from PRD.md. Plan first; implement within file ownership. Do not change API schemas without team agreement. Report commands, actual outputs and blockers. Do not commit, push, or deploy until authorized."
@@ -213,18 +212,16 @@ Use ChatGPT to explain unfamiliar concepts or plan/debug; Codex/Copilot for repo
 **Decision rule:** never weaken policy checks to get an impressive demo. Stub ≠ real model; simulated reset ≠ actual Docker restart. Mark missing milestones honestly.
 
 ## 10. Final verification and delivery
-- [ ] Demo host: README start commands work; both demo services healthy.
-- [ ] Actual docker stop of bundled demo-api causes one incident; dashboard shows real data.
-- [ ] Investigate: model source and cited evidence visible, real model pass if available.
-- [ ] Before approval, no restart; wrong/stale/duplicate actions rejected without execution.
-- [ ] Approved allowed restart executed once; three fresh healthy probes + dependency; real report/audit.
-- [ ] Failure path and provider unavailable/invalid output handled without false success.
-- [ ] All core acceptance tests from CONTEXT section 11 run or explicitly marked unrun with reason.
-- [ ] pytest suite and npm run build; record actual output.
-- [ ] Fresh clone verified, no credentials/real logs/runtime DB tracked.
-- [ ] Main reviewed, release freeze agreed; backup demo/video and PPT prepared.
-- [ ] Confirm organizer deadline, submission fields, project visibility permission, Adaption link and access. Save portal receipt.
-- [ ] Update README/project status and docs/evaluation.md; no unverified claim or invented percentages.
+
+- [x] Demo host reached a healthy localhost baseline with an isolated database. A real Docker stop caused one incident after three failed probes.
+- [x] The integrated run used a labeled stub diagnosis. An earlier live Ollama trial is recorded separately. Measured Adaption validation is unavailable.
+- [x] The approved restart executed once and verified three consecutive healthy rounds for both services. The recovered report, audit, and evidence hashes were verified.
+- [x] The exact release candidate passed the full backend suite, frontend lockfile checks, lint, and production build.
+- [ ] Review remaining acceptance evidence and record unperformed cases, including live DB01 and the rejected, expired, or unsupported demo case.
+- [ ] **QA01:** A teammate follows the README from a fresh clone on another machine and records the result.
+- [x] **Public fixture preview:** Deployment and initial/Refresh now smoke observations are team-reported at [cloudpilot-psi.vercel.app](https://cloudpilot-psi.vercel.app/) (revision `55e4d35`); no recovery action was triggered. See [frontend acceptance](docs/frontend-acceptance.md). This does not verify recovery mutations or backend authorization.
+- [ ] **RS-08:** Complete the release review, record the decision, and complete the evaluation documentation; the planned `docs/evaluation.md` is unavailable in this release checkout.
+- [ ] **Submission sign-off:** Confirm the exact portal cutoff, required fields, repo visibility and license, accepted demo link, and any Adaption link requirement. Confirm the short video, backup recording, and presentation are ready, then retain the submission receipt.
 
 ### Three-minute demo order
 0:00–0:25 problem + healthy state. 0:25–0:50 trigger isolated stop and show incident. 0:50–1:25 investigate with actual model/source and evidence. 1:25–1:55 approve fixed restart and verify health. 1:55–2:20 show report + rejected action/unknown case. 2:20–3:00 architecture, Adaption status, actual metrics, limitations. If live failure, use clearly labeled recorded real run.

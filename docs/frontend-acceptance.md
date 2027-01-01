@@ -1,10 +1,10 @@
 # CloudPilot frontend acceptance
 
-**Frontend owner:** Cap S  
-**Scope:** Current frontend implementation in `frontend/`  
+**Frontend owner:** Cap S\
+**Scope:** Cap S frontend acceptance for public-preview implementation `679b35d`, merged into `main` in PR #13 (`55e4d35`)\
 **Verification date:** 2027-01-01
 
-This document records behavior visible in the frontend source and checks run locally. It does not assert that the frontend is deployed or that a full browser-to-backend scenario was exercised.
+This document records source/build checks for the public-preview implementation and separately attributed team-reported deployed smoke results. It does not claim a full browser-to-backend scenario.
 
 ## Architecture and technology
 
@@ -52,7 +52,9 @@ In development with the public-preview flag off, the fixture toggle switches bet
 
 ## Public preview safety
 
-Setting the build-time variable `VITE_PUBLIC_PREVIEW=true` enables public preview behavior in `frontend/src/App.tsx` and `frontend/src/api.ts`:
+The following source-level guard details describe the Cap S implementation at `679b35d`, included in `main` through PR #13 (`55e4d35`). The merged `frontend/src/App.tsx` and `frontend/src/api.ts` both use `VITE_PUBLIC_PREVIEW`. The source and build checks are separate from the team-reported deployed smoke observations below, and the deployed bundle's source parity was not independently verified.
+
+Setting the build-time variable `VITE_PUBLIC_PREVIEW=true` enables public preview behavior in that implementation's `frontend/src/App.tsx` and `frontend/src/api.ts`:
 
 - The app initializes in fixture mode and displays the persistent banner label `Interactive Preview — Simulated Data`.
 - The fixture-mode toggle is hidden, so the UI cannot switch to live mode.
@@ -76,12 +78,20 @@ Commands were run from `frontend/` on 2027-01-01:
 
 These checks establish lint/build results only. They do not establish a browser smoke test or a live frontend/backend integration result.
 
+## Public-preview smoke check (team-reported)
+
+**Deployment authorization:** Cap RS approved the frontend-only simulated-data preview for deployment on January 1, 2027, at production revision `55e4d35`: [https://cloudpilot-psi.vercel.app/](https://cloudpilot-psi.vercel.app/). The approved scope excludes public backend and Docker executor exposure. Authorization was communicated during team coordination and was not separately recorded in the repository before this confirmation; Cap RS's written confirmation is now available as supporting approval evidence. This records authorization separately from verification.
+
+**Post-deployment verification:** Cap S passed verification of the deployed preview. The reported visible UI included the Public Preview label, simulated-data banner, disclaimer, service fixtures, and incident fixtures.
+
+No Fetch/XHR requests were observed during initial page load or after clicking **Refresh now**. Recovery actions were not triggered. This is a team-reported public-preview smoke observation; no browser trace or public-preview screenshot is retained in this repository. It does not establish that every network request type is absent, test recovery mutations, or establish backend authorization.
+
 ## Known limitations and deployment status
 
-- Frontend automated tests and browser-level acceptance evidence were not found in the repository inspection.
+- No frontend automated test script/files or retained browser trace were found in the repository. A team-reported public-preview smoke check is recorded above; it did not trigger recovery actions.
 - Fixture interactions are intentionally limited; investigation, approval, and rejection are unavailable in fixture mode, and only the recovered fixture has a report.
 - Live mode depends on a reachable API and the configured API base URL. No live integration run is recorded in this acceptance note.
-- Deployment is pending/unverified. No Vercel deployment completion, deployed URL, or deployment evidence is claimed.
+- The public preview deployment and revision are team-reported above. The local lint/build checks do not independently verify that deployment or establish its source-to-checkout relationship.
 
 ## Evidence sources
 
@@ -90,4 +100,4 @@ These checks establish lint/build results only. They do not establish a browser 
 - Request methods, paths, error handling, base URL, and preview request guard: `frontend/src/api.ts`.
 - UI models and fixture content: `frontend/src/types.ts`, `frontend/src/fixtures.ts`, and `frontend/src/components/`.
 - Verification results: local outputs from the lint and production build commands listed above.
-- Test/deployment limitation: inspected frontend file list and package scripts; no frontend test script/files or deployment artifact/URL was present in the inspected repository evidence.
+- Test/deployment limitation: inspected frontend file list and package scripts; no frontend test script/files, browser trace, or retained public-preview screenshot was present in the inspected repository evidence. Public-preview smoke results above are team-reported.

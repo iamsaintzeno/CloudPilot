@@ -147,7 +147,7 @@ git commit -m "feat: add demo services and monitor"
 git push
 
 # Cap RJ example
-git add frontend/src/components/StatusCard.tsx frontend/src/components/EvidenceList.tsx frontend/src/components/IncidentReport.tsx docs/smoke-checklist.md
+git add frontend/src/components/StatusCard.tsx frontend/src/components/EvidenceList.tsx frontend/src/components/IncidentReport.tsx
 git diff --cached
 git commit -m "feat: add status and evidence components"
 git push
@@ -202,6 +202,7 @@ npm run build
 cd ..
 git status
 ```
+The current result notes are in `README.md`, `docs/cap-a-a04-closure-a06-monitoring-evidence.md`, and `docs/frontend-acceptance.md`. The originally planned `docs/smoke-checklist.md` and `docs/evaluation.md` are unavailable in this release checkout; do not cite them as completed evidence.
 If dependency versions differ, coordinate a lockfile/requirements update by the owner. Run a fresh clone from another machine. Check commit history and tracked files (`git ls-files`), confirm no credentials/data, verify organizer submission requirements. Only after approval, RS may tag the reviewed release:
 ```powershell
 git switch main
@@ -209,7 +210,7 @@ git pull --ff-only origin main
 git tag -a v0.1.0 -m "OpenVerse CloudPilot prototype"
 git push origin v0.1.0
 ```
-No deployment or visibility change until explicitly approved. Share final GitHub URL, accepted demo link/video and actual metrics. If public repository required, verify secrets and license before changing visibility. Never present an incomplete model or stub as trained AI.
+No deployment or visibility change until explicitly approved. A team-reported static simulated-data preview is documented in README and the frontend acceptance note; this does not establish backend exposure or recovery behavior. Share final GitHub URL, accepted demo link/video and actual metrics. If public repository required, verify secrets and license before changing visibility. Never present an incomplete model or stub as trained AI.
 
 ## 11. Team routine
 Post a compact status in team chat every evening: captain, branch, commit/PR, implemented tasks, tests actually run, blocker, next task. Ask for help after 45 minutes blocked. RS handles backend integration, S handles UI integration, A owns evidence quality and demo environment, RJ validates reproduction and reports defects. Keep the full implementation schedule in CONTEXT (Dec 27–Jan 1); update together as needed.

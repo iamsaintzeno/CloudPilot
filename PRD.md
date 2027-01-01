@@ -160,7 +160,7 @@ Canonical connections, exact API paths, JSON schemas, state transitions and star
 Docker host access remains privileged; allowlisting alone is not a production security boundary. CORS is not authentication. Public multi-tenant security requires further work.
 
 ## 9. Metrics and evaluation
-Targets, not measured results. Actual results go in docs/evaluation.md by Cap RJ with RS/A/S inputs.
+Targets, not measured results. `docs/evaluation.md` was planned for Cap RJ with RS/A/S input but is unavailable in the current release checkout. Current documented results are in README and the Cap A/Cap S evidence notes; keep targets separate from verified results.
 
 | Metric | Definition / release test |
 |---|---|
