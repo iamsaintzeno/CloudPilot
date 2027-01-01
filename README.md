@@ -128,7 +128,9 @@ Stop the frontend, control API, monitor, and executor with Ctrl+C. Then run `doc
 
 The dashboard calls the loopback control API on port 8000. The monitor probes the two loopback Compose services on ports 8001 and 8002 and records observations in the shared SQLite database. The private host executor reads approved actions from that database, checks the demo container's identity, runs the allowlisted restart, and records verification. Keep the control API, executor, Docker socket, SQLite data, and Ollama private.
 
-**Public preview status: pending deployment.** The planned public preview is a static dashboard walkthrough using **Fixture Preview** and synthetic incident data. Approval, rejection, and investigation controls are disabled in fixture mode. The checked-in dashboard defaults to live mode on localhost. Use the retained live evidence or a clearly labeled recording to demonstrate the actual recovery. Submission sign-off includes confirming what the organizer will accept as the demo link.
+**Public preview status: deployed, based on team report.** The static simulated-data preview is at [cloudpilot-psi.vercel.app](https://cloudpilot-psi.vercel.app/) (production revision `55e4d35`). The team reported that its Public Preview label, simulated-data banner, disclaimer, and service/incident fixtures were visible, with no Fetch/XHR observed on initial load or after **Refresh now**. Recovery actions were not triggered. This preview is separate from the live local integrated recovery demonstration; it does not demonstrate backend recovery or mutation behavior. The checked-in `docs/final-release` frontend remains the localhost implementation. See [frontend acceptance and preview smoke notes](docs/frontend-acceptance.md).
+
+The live local recovery demonstration and its backend evidence are documented in [Cap A's A-04/A-06 record](docs/cap-a-a04-closure-a06-monitoring-evidence.md). Its canonical backend archive is [verified-backend-evidence.zip](docs/evidence/integrated-demo/verified-backend-evidence.zip); the separate local/fixture screenshots are in [the screenshots folder](docs/evidence/integrated-demo/screenshots/). Submission sign-off, including the organizer's accepted demo link, remains pending.
 
 ## Release verification
 
@@ -155,6 +157,15 @@ Unknown runtime denial and the R02/R03 failure and interruption paths passed aut
 Verified evidence: Dec 30 Ollama incident `9b789bf4-0346-456d-922b-e3e090bf36c3` recorded diagnosis source `ollama`, a supported diagnosis with two valid evidence citations, and a successful recovery with three reported healthy verification checks. Investigation elapsed approximately 12.143 seconds from investigation request to `awaiting_approval`; this is not model inference latency. Actual Ollama inference latency and the historical model identifier were not independently retained.
 
 The final integrated demonstration used the deterministic **stub** for diagnosis. Monitoring, human approval, Docker recovery, and verification ran live. The provider decision was recorded on Dec 30 after the Dec 28 G2 gate. Measured Adaption validation remains unavailable. No training artifacts, trained model, held-out comparison, or measured improvement were retained.
+
+## Team & Contributions
+
+| Captain | Contributions | GitHub |
+|---|---|---|
+| **Cap RS — Rushikesh** | Project architecture, backend, AI integration, recovery engine, Docker execution, team integration, and release management. | [iamsaintzeno](https://github.com/iamsaintzeno) |
+| **Cap A — Anushka** | Service monitoring, demo services, monitoring validation, and evidence documentation. | [anushka-29007](https://github.com/anushka-29007) |
+| **Cap S — Samruddhi** | Frontend architecture, dashboard, API integration, and public preview implementation. | [Samruddhi2507](https://github.com/Samruddhi2507) |
+| **Cap RJ — Rutuja** | UI components, smoke testing, quality assurance, evaluation, and documentation consolidation. | [rutujauddesh](https://github.com/rutujauddesh) |
 
 ## License
 To be decided by the team before public release. Do not publish secrets or private datasets.

@@ -2,6 +2,8 @@
 **OpenVerse '26 | QuantumCoders | 28–29 December 2026 (IST)**  
 Prepared 27 December. Main goal: **finish the full scoped MVP by the evening of Dec 29**, leaving time for prototype/PPT submission. The previous broader plan extends to Jan 1; Dec 30–Jan 1 remain for final verification, fixes and submission. No assumption that existing code is complete.
 
+**Status note:** The dates, estimates, gates, and original task TODOs below are historical sprint planning. The release evidence and current disposition are recorded in the release sections and linked owner documents; historical targets are not evidence that a check passed.
+
 ## 1. Team agreement before coding (Dec 27 evening, if available)
 - [ ] Cap RS adds PRD.md and PLANNING.md to the repository alongside README.md, CONTEXT.md, GITHUB_GUIDE.md.
 - [ ] Confirm official event deadlines and whether local/recorded demo and Adaption participation satisfy requirements.
@@ -112,7 +114,7 @@ Status starts TODO. Use the status section below to track progress; no task is d
 - **RS-06 provider decision (2026-12-30):** complete for provider selection and limitation disclosure. Primary provider: Ollama; configured model: `qwen2.5:3b`; fallback: the existing explicitly labeled deterministic stub, subject to the existing safety gates. Dec 30 evidence includes Ollama incident `9b789bf4-0346-456d-922b-e3e090bf36c3`, source `ollama`, one supported diagnosis with two valid evidence citations, and successful recovery with three reported healthy verification checks. Investigation reached `awaiting_approval` approximately 12.143 seconds after investigation request; this is not model inference latency. Actual model inference latency and the historical model identifier were not independently retained.
 - **RS-06 limitations:** The provider decision was recorded on Dec 30, after the Dec 28 G2 gate. Earlier project notes mentioned synthetic dataset preparation. Adaption trained-model validation remains unavailable. No independent training artifacts, trained model, held-out baseline/adapted comparison, or measured improvement were retained.
 - **RS-07 safety and live coverage limits:** Automated tests cover unknown runtime denial, wrong or stale approvals, duplicates, R02 terminal failure without retry, and R03 interrupted recovery without replay. Live unknown-runtime denial, R02 command or health failure, and R03 worker interruption were not performed. The recovered dashboard refresh did not exercise DB01's live control API restart. A live rejected, expired, or unsupported demo case has not been verified in the retained integrated run.
-- **A-06:** Demo review and limitation sign-off remain open.
+- **A-06:** The integrated monitoring evidence review is documented in [Cap A's evidence record](docs/cap-a-a04-closure-a06-monitoring-evidence.md), and its canonical backend archive is `docs/evidence/integrated-demo/verified-backend-evidence.zip`. Evidence review is recorded; owner demo review and limitation sign-off remain open.
 - **QA01 and RS-08:** The candidate passed its automated checks and the demo host run. Independent clean-machine setup, the overall release decision, and submission sign-off remain pending.
 
 ### Cap S — feat/frontend (13–14 h)
@@ -186,9 +188,9 @@ Contract or safety changes: none / needs review
 | Captain | Active task | Status | Next handoff | PR |
 |---|---|---|---|---|
 | Cap RS | RS-08 | Implementation merged, candidate verified, A-04 closed for the scoped demo | QA01 and release/submission sign-off | #12 (implementation) |
-| Cap S | S-01 | TODO | Fixture/types to RJ | — |
-| Cap A | A-01 | TODO | Healthy demo | — |
-| Cap RJ | RJ-01 | TODO | Component props | — |
+| Cap S | Frontend acceptance | Local lint/build results recorded; public preview deployment and smoke are team-reported at revision `55e4d35`; source parity with this release checkout is not established | Review frontend acceptance note; QA01 remains separate | — |
+| Cap A | A-04 / A-06 | A-04 closure recorded; A-06 evidence review documented; owner sign-off pending | Review evidence qualifications and sign-off | — |
+| Cap RJ | QA01 / documentation review | Independent fresh-clone QA01 and release/submission sign-off remain pending | Review docs and coordinate independent QA01 | — |
 
 ## 8. AI assistants: working instructions
 Every coding session starts by reading all five files and checking branch/status. Use the captain-specific prompts in CONTEXT, adding: "My active task is [ID] from PLANNING.md; my acceptance criteria are [IDs] from PRD.md. Plan first; implement within file ownership. Do not change API schemas without team agreement. Report commands, actual outputs and blockers. Do not commit, push, or deploy until authorized."
@@ -217,8 +219,8 @@ Use ChatGPT to explain unfamiliar concepts or plan/debug; Codex/Copilot for repo
 - [x] The exact release candidate passed the full backend suite, frontend lockfile checks, lint, and production build.
 - [ ] Review remaining acceptance evidence and record unperformed cases, including live DB01 and the rejected, expired, or unsupported demo case.
 - [ ] **QA01:** A teammate follows the README from a fresh clone on another machine and records the result.
-- [ ] **Public fixture preview:** Pending deployment. Verify the public URL and synthetic data labeling once the static preview is deployed.
-- [ ] **RS-08:** Complete the release review, record the decision, and complete the evaluation documentation.
+- [x] **Public fixture preview:** Deployment and initial/Refresh now smoke observations are team-reported at [cloudpilot-psi.vercel.app](https://cloudpilot-psi.vercel.app/) (revision `55e4d35`); no recovery action was triggered. See [frontend acceptance](docs/frontend-acceptance.md). This does not verify recovery mutations or backend authorization.
+- [ ] **RS-08:** Complete the release review, record the decision, and complete the evaluation documentation; the planned `docs/evaluation.md` is unavailable in this release checkout.
 - [ ] **Submission sign-off:** Confirm the exact portal cutoff, required fields, repo visibility and license, accepted demo link, and any Adaption link requirement. Confirm the short video, backup recording, and presentation are ready, then retain the submission receipt.
 
 ### Three-minute demo order

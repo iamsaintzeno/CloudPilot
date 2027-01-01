@@ -39,6 +39,8 @@ All three Python processes run on one trusted developer host, with a single shar
 
 No public binding; CORS exact frontend localhost origins only. No production authentication is claimed for this local demo. Require same-origin or allowed Origin for browser mutations, JSON content-type, and explicit approval; reject cross-origin mutations. Public deployment needs separate authentication, CSRF, rate limits and authorization review. Never trust CORS alone as authorization.
 
+The team reports a deployed static public preview with simulated data; its smoke check did not trigger recovery actions. This does not change the localhost backend trust boundary or establish backend authorization. See [frontend acceptance](docs/frontend-acceptance.md) for the qualified report.
+
 ## 3. Planned repository tree and ownership
 ```text
 CloudPilot/
@@ -80,11 +82,11 @@ CloudPilot/
         IncidentReport.tsx         RJ
         ...                        S (other components)
   docs/
-    smoke-checklist.md             RJ
-    evaluation.md                  RJ + RS
+    smoke-checklist.md             RJ (planned; unavailable in current release checkout)
+    evaluation.md                  RJ + RS (planned; unavailable in current release checkout)
   data/                            runtime only; ignored
 ```
-Only owners edit their paths unless they agree in chat. Cap S supplies TypeScript types and fixture objects early; Cap RJ imports them without editing the shared type file. Cap RS owns dependency changes for backend; Cap S owns frontend dependencies. All new files in this tree are planned, not already present.
+Only owners edit their paths unless they agree in chat. Cap S supplies TypeScript types and fixture objects early; Cap RJ imports them without editing the shared type file. Cap RS owns dependency changes for backend; Cap S owns frontend dependencies. This is the original planned tree, not a complete inventory of the current release checkout. In particular, `docs/smoke-checklist.md` and `docs/evaluation.md` are not present and must not be cited as retained evidence.
 
 ## 4. Service and monitor contract (Cap A)
 - `GET /health` on demo-api returns 200 with {"status":"healthy"} when dependency is reachable, 503 with {"status":"unhealthy"} otherwise. Internal dependency URL is fixed to its Compose service address.
@@ -226,9 +228,9 @@ Done: actual unhealthy status triggers one incident; correct recovery signals; n
 
 ### Cap RJ — UI components, QA and documentation
 1. Build StatusCard, EvidenceList and IncidentReport using S's types and fixtures; independently render null/loading/failed states.
-2. Write smoke-checklist.md: healthy, failure, investigate, approve, verify, reject duplicate, unknown provider.
+2. Write the planned `docs/smoke-checklist.md`: healthy, failure, investigate, approve, verify, reject duplicate, unknown provider. It is unavailable in the current release checkout.
 3. Pair with A to run scenarios; add simple API smoke test with support (no real Docker in unit tests).
-4. Record actual results in evaluation.md; fresh clone run, maintain README and prepare demo script.
+4. Record actual results in the planned `docs/evaluation.md`; it is not present in the current release checkout. Current results are recorded in README and the Cap A/Cap S evidence notes. Also perform the fresh-clone run, maintain README and prepare the demo script.
 Done: functional components merged; real smoke report with commands/output; can explain each test.
 
 ## 11. Acceptance and evaluation
@@ -250,7 +252,7 @@ Done: functional components merged; real smoke report with commands/output; can 
 | DB01 | Restart API after finished incident | Report and audit still available |
 | QA01 | Fresh clone on another team machine | Documented startup, tests, demo |
 
-Use pytest for state/policy/monitor/adapter/executor tests with mocked Docker and HTTP; perform real smoke tests only on the isolated demo. Test normal and missing-evidence cases too. Aim for five controlled crash trials, three normal runs and at least three invalid-action tests if time permits. Test secondary cases if implemented. Capture counts and elapsed time, not invented percentages; report actual sample size, failure/unknown cases and model source. Keep API key and raw model response out of public reports. Run frontend build and backend suite before merge; record limitations in docs/evaluation.md.
+Use pytest for state/policy/monitor/adapter/executor tests with mocked Docker and HTTP; perform real smoke tests only on the isolated demo. Test normal and missing-evidence cases too. Aim for five controlled crash trials, three normal runs and at least three invalid-action tests if time permits. Test secondary cases if implemented. Capture counts and elapsed time, not invented percentages; report actual sample size, failure/unknown cases and model source. Keep API key and raw model response out of public reports. Run frontend build and backend suite before merge. `docs/evaluation.md` is planned but unavailable in this release checkout; current documented results are in README and the owner evidence notes.
 
 ## 12. Remaining OpenVerse schedule (IST)
 Based on earlier team timeline: prototype/PPT Dec 29 11:59 PM and final Jan 1 11:59 PM. Confirm official portal deadlines, required deliverables and any repo visibility or prior-code rules now. As of Dec 27 evening, do not plan a full extra day today. Hours below are targets, not commitments.
