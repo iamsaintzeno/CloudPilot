@@ -1,7 +1,7 @@
 # CloudPilot frontend acceptance
 
-**Frontend owner:** Cap S  
-**Scope:** Cap S frontend acceptance documented from `origin/feat/public-preview` (implementation commit `679b35d`)  
+**Frontend owner:** Cap S\
+**Scope:** Cap S frontend acceptance for public-preview implementation `679b35d`, merged into `main` in PR #13 (`55e4d35`)\
 **Verification date:** 2027-01-01
 
 This document records source/build checks for the public-preview implementation and separately attributed team-reported deployed smoke results. It does not claim a full browser-to-backend scenario.
@@ -52,7 +52,7 @@ In development with the public-preview flag off, the fixture toggle switches bet
 
 ## Public preview safety
 
-The following source-level guard details describe the Cap S implementation at `679b35d`. The current `docs/final-release` checkout's `frontend/src/App.tsx` and `frontend/src/api.ts` do not contain `VITE_PUBLIC_PREVIEW`; deployed behavior below is recorded separately from this checkout's source/build verification.
+The following source-level guard details describe the Cap S implementation at `679b35d`, included in `main` through PR #13 (`55e4d35`). The merged `frontend/src/App.tsx` and `frontend/src/api.ts` both use `VITE_PUBLIC_PREVIEW`. The source and build checks are separate from the team-reported deployed smoke observations below, and the deployed bundle's source parity was not independently verified.
 
 Setting the build-time variable `VITE_PUBLIC_PREVIEW=true` enables public preview behavior in that implementation's `frontend/src/App.tsx` and `frontend/src/api.ts`:
 

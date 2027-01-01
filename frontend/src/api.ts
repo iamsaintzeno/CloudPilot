@@ -10,6 +10,7 @@ import type {
 const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL?.trim() || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
+const PUBLIC_PREVIEW = import.meta.env.VITE_PUBLIC_PREVIEW === "true";
 
 export class ApiClientError extends Error {
   readonly status: number | null;
@@ -62,6 +63,10 @@ async function request<T>(
   expectedStatus: number,
   body?: object,
 ): Promise<T> {
+  if (PUBLIC_PREVIEW) {
+    throw new ApiClientError("Backend requests are disabled in public preview mode.", null);
+  }
+
   let response: Response;
 
   try {

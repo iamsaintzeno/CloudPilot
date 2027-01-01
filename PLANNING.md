@@ -188,7 +188,7 @@ Contract or safety changes: none / needs review
 | Captain | Active task | Status | Next handoff | PR |
 |---|---|---|---|---|
 | Cap RS | RS-08 | Implementation merged, candidate verified, A-04 closed for the scoped demo | QA01 and release/submission sign-off | #12 (implementation) |
-| Cap S | Frontend acceptance | Local lint/build results recorded; public preview deployment and smoke are team-reported at revision `55e4d35`; source parity with this release checkout is not established | Review frontend acceptance note; QA01 remains separate | — |
+| Cap S | Frontend acceptance | Local lint/build results recorded. Public-preview source is on `main` via PR #13. Deployment and smoke at `55e4d35` are team-reported, and deployed bundle parity was not independently verified | Review frontend acceptance note; QA01 remains separate | — |
 | Cap A | A-04 / A-06 | A-04 closure recorded; A-06 evidence review documented; owner sign-off pending | Review evidence qualifications and sign-off | — |
 | Cap RJ | QA01 / documentation review | Independent fresh-clone QA01 and release/submission sign-off remain pending | Review docs and coordinate independent QA01 | — |
 

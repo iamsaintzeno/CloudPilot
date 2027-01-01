@@ -1,7 +1,7 @@
 # Cap A A-04 closure and A-06 monitoring evidence
 
-**Prepared against:** `main` at `0354a021b03107f78f8e5e408ec9a8655aadfb55`  
-**A-04 disposition:** Official PASS / closed at `0354a021`  
+**Prepared against:** `main` at `0354a021b03107f78f8e5e408ec9a8655aadfb55`\
+**A-04 disposition:** Official PASS / closed at `0354a021`\
 **A-06 disposition:** Integrated monitoring evidence reviewed and documented; monitoring evidence requirements satisfied.
 **A-06 owner sign-off:** Demo review and limitation sign-off remain open.
 
@@ -28,7 +28,7 @@ The acceptance decision is PASS at commit `0354a021`. The retained live evidence
 
 ### A-04 artifact references and hashes
 
-**Live evidence ZIP:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Live-Evidence-20261230T122703Z.zip`  
+**Live evidence ZIP:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Live-Evidence-20261230T122703Z.zip`\
 SHA-256: `CC82F877B97B254D22F549F512BE1A0B15059D84866FCFA967B57E83E56EABF7`
 
 Important files inside that ZIP:
@@ -44,12 +44,12 @@ Important files inside that ZIP:
 - `runtime-observations.csv`, `monitor.log`, `worker.log`
 - `SHA256SUMS.txt`
 
-**Outer session archive:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Live-20261230T115549Z-e70e0a64.zip`  
-SHA-256: `42D52044BF928CFADBFB8F2967DE55AE7F5F27FDC25BBD7F0F653D7514151DCC`  
+**Outer session archive:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Live-20261230T115549Z-e70e0a64.zip`\
+SHA-256: `42D52044BF928CFADBFB8F2967DE55AE7F5F27FDC25BBD7F0F653D7514151DCC`\
 It includes the final live evidence ZIP and the session database/lock artifacts. Preserve the archive as retained evidence; do not use its database as a demo database.
 
-**Earlier A-04 evidence package:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Evidence.zip`  
-SHA-256: `D393AFE9C065097727D7033F8C7B5F2C6FDAA7193F46FB8D5C455FC5884698F6`  
+**Earlier A-04 evidence package:** `C:\Users\LENOVO\OneDrive\Desktop\CloudPilot-A04-Evidence.zip`\
+SHA-256: `D393AFE9C065097727D7033F8C7B5F2C6FDAA7193F46FB8D5C455FC5884698F6`\
 The duplicate `CloudPilot-A04-Evidence (1).zip` has the same SHA-256. Its embedded `A04-AUDIT.md` is an earlier audit marked NOT PASSED and is superseded by the live package and closure-commit validation above; retain it as historical provenance rather than the current disposition.
 
 **Final isolated sanitized-log validation:**
